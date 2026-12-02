@@ -37,7 +37,14 @@ for suite in "${SUITES[@]}"; do
     OUT="$(run_docker "$suite")" || true
   fi
   printf '%s\n' "$OUT"
-  if ! printf '%s' "$OUT" | grep -qE '(OK|ALL PASSED)'; then
+  # A suite that printed FAILED must fail the run, even though it also
+  # printed "OK" for the checks that passed.
+  if printf '%s' "$OUT" | grep -q 'FAILED'; then
+    echo "run-aura-engine-tests: FAILED ($suite)" >&2
+    exit 1
+  fi
+  # the older suites end with "<name>: OK", the newer ones with "ALL PASSED"
+  if ! printf '%s' "$OUT" | grep -qE 'ALL PASSED|: OK'; then
     echo "run-aura-engine-tests: FAILED ($suite)" >&2
     exit 1
   fi

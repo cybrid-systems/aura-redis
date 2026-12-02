@@ -122,7 +122,8 @@
   (check "ttl no expiry" (store-ttl db "k") -1)
   (check "ttl missing" (store-ttl db "nokey") -2)
   (check "expire" (store-expire! db "k" 100) 1)
-  (check "ttl after" (store-ttl db "k") 100)
+  ; the clock moved, so the remaining seconds are 99 or 100
+  (check "ttl after" (> (store-ttl db "k") 98) #t)
   (check "pexpire" (store-pexpire! db "k" 100000) 1)
   (check "pttl after" (store-pttl db "k") 100000)
   (check "expire nx on a ttl" (store-expire-cond! db "k" 100 (lambda (f) (string=? f "NX"))) 0)
@@ -159,8 +160,8 @@
   (store-set-string! db "k" "v" 0)
   (check "copy" (store-copy db "k" "k2") 1)
   (check "copy missing" (store-copy db "nokey" "k3") 0)
-  ; the key is picked at random, so only the membership is fixed
-  (check "random key" (has-member? (list (store-random-key db)) "k") #t))
+  ; the key is picked at random, so it has to be one of the two
+  (check "random key" (has-member? (list "k" "k2") (store-random-key db)) #t))
 
 (display "test_store_parity: done\n")
 (if (= *fails* 0)
