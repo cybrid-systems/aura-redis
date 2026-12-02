@@ -22,6 +22,9 @@ echo "=== ci-prod: Aura FFI typed ==="
 echo "=== ci-prod: Aura TCP typed ==="
 ./scripts/run-aura-tcp-tests.sh
 
+echo "=== ci-prod: Aura pure-engine store suites ==="
+./scripts/run-aura-engine-tests.sh
+
 run P0.1 tests/test_prod_protocol.py
 run P0.2 tests/test_prod_memory.py
 run P0.3 tests/test_prod_ttl.py

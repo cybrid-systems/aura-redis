@@ -100,22 +100,22 @@
     (expect-int "HSET" (redis-call sock "HSET" "h" "a" "1") 1)
     (expect-bulk "HGET" (redis-call sock "HGET" "h" "a") "1")
     (expect-int "HLEN" (redis-call sock "HLEN" "h") 1)
-    (expect-bulk "TYPE-hash" (redis-call sock "TYPE" "h") "hash")
+    (expect-simple "TYPE-hash" (redis-call sock "TYPE" "h") "hash")
 
     ; LIST
     (expect-int "LPUSH" (redis-call sock "LPUSH" "L" "x") 1)
     (expect-int "RPUSH" (redis-call sock "RPUSH" "L" "y") 2)
     (expect-bulk "LINDEX" (redis-call sock "LINDEX" "L" "0") "x")
-    (expect-bulk "TYPE-list" (redis-call sock "TYPE" "L") "list")
+    (expect-simple "TYPE-list" (redis-call sock "TYPE" "L") "list")
 
     ; ZSET
     (expect-int "ZADD" (redis-call sock "ZADD" "z" "1.5" "m1") 1)
     (expect-bulk "ZSCORE" (redis-call sock "ZSCORE" "z" "m1") "1.5")
     (expect-int "ZCARD" (redis-call sock "ZCARD" "z") 1)
-    (expect-bulk "TYPE-zset" (redis-call sock "TYPE" "z") "zset")
+    (expect-simple "TYPE-zset" (redis-call sock "TYPE" "z") "zset")
 
     ; TYPE none
-    (expect-bulk "TYPE-none" (redis-call sock "TYPE" "nope") "none")
+    (expect-simple "TYPE-none" (redis-call sock "TYPE" "nope") "none")
 
     ; WRONGTYPE
     (expect-simple "SET" (redis-call sock "SET" "s" "v") "OK")

@@ -35,10 +35,22 @@
         store-list-push!
         store-list-pop!
         store-list-len
+        store-list-range
         store-hash-set!
         store-hash-get
         store-hash-del!
-        store-hash-getall)
+        store-hash-getall
+        store-zadd!
+        store-zscore
+        store-zrem
+        store-zcard
+        store-zrange
+        store-sadd!
+        store-srem
+        store-sismember
+        store-scard
+        store-smembers
+        store-spop)
 
 (define (store-new)
   (hash))
@@ -305,6 +317,37 @@
       0
       (hash-ref e "n" 0))))
 
+; The elements of a list entry in logical order: L ++ reverse(R).
+(define (list-items e)
+  (append (hash-ref e "L" (list)) (reverse (hash-ref e "R" (list)))))
+
+; LRANGE key start stop -> list of elements (Redis index semantics:
+; negative indices count from the end, the range is clamped).
+(define (store-list-range db key start stop)
+  (let ((e (store-get db key)))
+    (if (or (not e) (not (string=? (hash-ref e "t" "") "list")))
+      (list)
+      (let ((items (list-items e))
+            (n (length items))
+            (s start)
+            (p stop))
+        (if (< s 0) (set! s (+ n s)))
+        (if (< p 0) (set! p (+ n p)))
+        (if (< s 0) (set! s 0))
+        (if (>= p n) (set! p (- n 1)))
+        (if (or (>= s n) (< p s))
+          (list)
+          (let ((out (list))
+                (i 0)
+                (rest items))
+            (while (lambda () (and (pair? rest) (<= i p)))
+              (lambda ()
+                (if (>= i s)
+                  (set! out (cons (car rest) out)))
+                (set! i (+ i 1))
+                (set! rest (cdr rest))))
+            (reverse out)))))))
+
 (define (store-ensure-hash! db key)
   (let ((e (hash-ref db key #f)))
     (cond
@@ -357,6 +400,7 @@
           (hash-set! db key e))
         n))))
 
+; HGETALL returns flat [field, value, field, value, ...] pairs.
 (define (store-hash-getall db key)
   (let ((e (store-get db key)))
     (if (or (not e) (not (string=? (hash-ref e "t" "") "hash")))
@@ -366,7 +410,293 @@
             (out (list)))
         (while (lambda () (pair? ks))
           (lambda ()
-            (set! out (cons (hash-ref h (car ks) "") out))
+            ; Cons field then value so the final reverse yields
+            ; [field, value, field, value, ...] — the RESP pair order.
             (set! out (cons (car ks) out))
+            (set! out (cons (hash-ref h (car ks) "") out))
             (set! ks (cdr ks))))
         (reverse out)))))
+
+; ---------- ZSET (sorted by score, then member lex) ----------
+; Entry "v" holds the member list, each member a (member . score) pair.
+; The list is kept sorted so ZRANGE is a prefix walk, not a sort per call.
+
+(define (store-ensure-zset! db key)
+  (let ((e (hash-ref db key #f)))
+    (cond
+      ((not e)
+       (let ((entry (hash)))
+         (hash-set! entry "t" "zset")
+         (hash-set! entry "v" (list))
+         (hash-set! entry "ex" 0)
+         (hash-set! db key entry)
+         entry))
+      ((string=? (hash-ref e "t" "") "zset") e)
+      (else #f))))
+
+; score-then-member ordering. Returns #t when (sa,ma) sorts before (sb,mb).
+(define (zset-before? sa ma sb mb)
+  (cond
+    ((< sa sb) #t)
+    ((> sa sb) #f)
+    ((string<? ma mb) #t)
+    ((string<? mb ma) #f)
+    (else #f)))
+
+; Insert (member . score) into a sorted member list; returns the new list.
+; The member wins on a tie-break of equal score (Redis: lex order).
+(define (zset-insert sorted member score)
+  (let ((out (list))
+        (rest sorted)
+        (placed #f))
+    (while (lambda () (and (pair? rest) (not placed)))
+      (lambda ()
+        (let ((cur (car rest)))
+          (if (zset-before? score member (car (cdr cur)) (car cur))
+            (begin
+              (set! out (cons (list member score) out))
+              (set! placed #t))
+            (begin
+              (set! out (cons cur out))
+              (set! rest (cdr rest)))))))
+    (if placed
+      (append (reverse out) rest)
+      (append (reverse out) (list (list member score))))))
+
+; Remove the member from the sorted list; returns (new-list removed?).
+(define (zset-remove sorted member)
+  (let ((out (list))
+        (rest sorted)
+        (removed #f))
+    (while (lambda () (pair? rest))
+      (lambda ()
+        (let ((cur (car rest)))
+          (if (string=? (car cur) member)
+            (set! removed #t)
+            (set! out (cons cur out))))
+        (set! rest (cdr rest))))
+    (list (reverse out) removed)))
+
+; Remove a plain string from a list of strings; returns (new-list removed?).
+(define (str-remove members member)
+  (let ((out (list))
+        (rest members)
+        (removed #f))
+    (while (lambda () (pair? rest))
+      (lambda ()
+        (let ((cur (car rest)))
+          (if (string=? cur member)
+            (set! removed #t)
+            (set! out (cons cur out))))
+        (set! rest (cdr rest))))
+    (list (reverse out) removed)))
+
+; Find a member's score; #f when absent.
+(define (zset-score-of sorted member)
+  (let ((rest sorted)
+        (found #f))
+    (while (lambda () (and (pair? rest) (not found)))
+      (lambda ()
+        (if (string=? (car (car rest)) member)
+          (set! found (car (cdr (car rest))))
+          (set! rest (cdr rest)))))
+    found))
+
+; ZADD key score member [score member ...] -> number of members added.
+; `pairs` is a list of (member score) two-element lists.
+(define (store-zadd! db key pairs)
+  (let ((e (store-touch! db key)))
+    (if (and e (not (string=? (hash-ref e "t" "") "zset")))
+      #f
+      (let ((ent (store-ensure-zset! db key))
+            (added 0)
+            (ps pairs))
+        (while (lambda () (pair? ps))
+          (lambda ()
+            (let ((member (car (car ps)))
+                  (score (car (cdr (car ps)))))
+              (let ((sorted (hash-ref ent "v" (list))))
+                (if (zset-score-of sorted member)
+                  (begin
+                    ; update the score, keep the list sorted
+                    (let ((r (zset-remove sorted member)))
+                      (set! sorted (zset-insert (car r) member score)))
+                    (hash-set! ent "v" sorted))
+                  (begin
+                    (hash-set! ent "v" (zset-insert sorted member score))
+                    (set! added (+ added 1))))))
+            (set! ps (cdr ps))))
+        (hash-set! db key ent)
+        added))))
+
+(define (store-zscore db key member)
+  (let ((e (store-get db key)))
+    (if (or (not e) (not (string=? (hash-ref e "t" "") "zset")))
+      #f
+      (zset-score-of (hash-ref e "v" (list)) member))))
+
+(define (store-zrem db key members)
+  (let ((e (store-touch! db key)))
+    (if (or (not e) (not (string=? (hash-ref e "t" "") "zset")))
+      0
+      (let ((sorted (hash-ref e "v" (list)))
+            (n 0)
+            (ms members))
+        (while (lambda () (pair? ms))
+          (lambda ()
+            (let ((r (zset-remove sorted (car ms))))
+              (if (car (cdr r))
+                (set! n (+ n 1)))
+              (set! sorted (car r)))
+            (set! ms (cdr ms))))
+        (if (= (length sorted) 0)
+          (hash-remove! db key)
+          (begin
+            (hash-set! e "v" sorted)
+            (hash-set! db key e)))
+        n))))
+
+(define (store-zcard db key)
+  (let ((e (store-get db key)))
+    (if (or (not e) (not (string=? (hash-ref e "t" "") "zset")))
+      0
+      (length (hash-ref e "v" (list))))))
+
+; ZRANGE key start stop -> list of members (score order). Redis index rules:
+; negative indices count from the end, and the range is clamped.
+(define (store-zrange db key start stop)
+  (let ((e (store-get db key)))
+    (if (or (not e) (not (string=? (hash-ref e "t" "") "zset")))
+      (list)
+      (let ((sorted (hash-ref e "v" (list)))
+            (n (length sorted))
+            (s start)
+            (p stop))
+        (if (< s 0) (set! s (+ n s)))
+        (if (< p 0) (set! p (+ n p)))
+        (if (< s 0) (set! s 0))
+        (if (>= p n) (set! p (- n 1)))
+        (if (or (>= s n) (< p s))
+          (list)
+          (let ((out (list))
+                (i 0)
+                (rest sorted))
+            (while (lambda () (and (pair? rest) (<= i p)))
+              (lambda ()
+                (if (>= i s)
+                  (set! out (cons (car (car rest)) out)))
+                (set! i (+ i 1))
+                (set! rest (cdr rest))))
+            (reverse out)))))))
+
+; ---------- SET (unordered unique members) ----------
+; Entry "v" holds the member list; membership is a linear scan, so sets
+; here are small-cardinality by design (the C data plane is the big one).
+
+(define (store-ensure-set! db key)
+  (let ((e (hash-ref db key #f)))
+    (cond
+      ((not e)
+       (let ((entry (hash)))
+         (hash-set! entry "t" "set")
+         (hash-set! entry "v" (list))
+         (hash-set! entry "ex" 0)
+         (hash-set! db key entry)
+         entry))
+      ((string=? (hash-ref e "t" "") "set") e)
+      (else #f))))
+
+(define (set-member? members member)
+  (let ((rest members)
+        (found #f))
+    (while (lambda () (and (pair? rest) (not found)))
+      (lambda ()
+        (if (string=? (car rest) member)
+          (set! found #t)
+          (set! rest (cdr rest)))))
+    found))
+
+; SADD key member [member ...] -> number of members added.
+; Members are kept in insertion order (SMEMBERS returns that order and
+; SPOP takes the first one). The append is O(n) per add, which is fine for
+; the small-cardinality sets this engine is for; the C data plane is the
+; large-scale path.
+(define (store-sadd! db key members)
+  (let ((e (store-touch! db key)))
+    (if (and e (not (string=? (hash-ref e "t" "") "set")))
+      #f
+      (let ((ent (store-ensure-set! db key))
+            (added 0)
+            (ms members))
+        (while (lambda () (pair? ms))
+          (lambda ()
+            (let ((cur (hash-ref ent "v" (list))))
+              (if (set-member? cur (car ms))
+                #f
+                (begin
+                  (hash-set! ent "v" (append cur (list (car ms))))
+                  (set! added (+ added 1)))))
+            (set! ms (cdr ms))))
+        (hash-set! db key ent)
+        added))))
+
+(define (store-srem db key members)
+  (let ((e (store-touch! db key)))
+    (if (or (not e) (not (string=? (hash-ref e "t" "") "set")))
+      0
+      (let ((cur (hash-ref e "v" (list)))
+            (n 0)
+            (ms members))
+        (while (lambda () (pair? ms))
+          (lambda ()
+            (let ((r (str-remove cur (car ms))))
+              ; str-remove works on any list of strings
+              (if (car (cdr r))
+                (set! n (+ n 1)))
+              (set! cur (car r)))
+            (set! ms (cdr ms))))
+        (if (= (length cur) 0)
+          (hash-remove! db key)
+          (begin
+            (hash-set! e "v" cur)
+            (hash-set! db key e)))
+        n))))
+
+(define (store-sismember db key member)
+  (let ((e (store-get db key)))
+    (if (or (not e) (not (string=? (hash-ref e "t" "") "set")))
+      #f
+      (set-member? (hash-ref e "v" (list)) member))))
+
+(define (store-scard db key)
+  (let ((e (store-get db key)))
+    (if (or (not e) (not (string=? (hash-ref e "t" "") "set")))
+      0
+      (length (hash-ref e "v" (list))))))
+
+(define (store-smembers db key)
+  (let ((e (store-get db key)))
+    (if (or (not e) (not (string=? (hash-ref e "t" "") "set")))
+      (list)
+      (hash-ref e "v" (list)))))
+
+; SPOP key [member] -> the removed member, or #f when the set is empty.
+(define (store-spop db key member)
+  (let ((e (store-touch! db key)))
+    (if (or (not e) (not (string=? (hash-ref e "t" "") "set")))
+      #f
+      (let ((cur (hash-ref e "v" (list))))
+        (if (null? cur)
+          #f
+          (let ((victim (if member
+                            (if (set-member? cur member) member #f)
+                            (car cur))))
+            (if (not victim)
+              #f
+              (let ((r (str-remove cur victim)))
+                (if (= (length (car r)) 0)
+                  (hash-remove! db key)
+                  (begin
+                    (hash-set! e "v" (car r))
+                    (hash-set! db key e)))
+                victim))))))))
