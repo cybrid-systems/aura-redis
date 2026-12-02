@@ -198,6 +198,10 @@ INFORMATIONAL = {
     "srandmember",
     # a set has no defined order
     "sdiff",
+    "sinter",
+    "sunion",
+    "smembers",
+    "hrandfield",
     "client id",
     "command count",
     "command docs",

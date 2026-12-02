@@ -91,7 +91,19 @@
         store-touch-count
         store-set-scan
         store-stream-xdel
-        store-copy)
+        store-copy
+        store-hash-setnx!
+        store-hash-strlen
+        store-hash-incr-float!
+        store-hash-randfield
+        store-set-move!
+        store-set-binary
+        store-zrangestore
+        store-set-diff
+        store-set-inter-store
+        store-zscan
+        store-random-key
+        store-zremrangebyscore)
 
 (define (store-new)
   (hash))
@@ -1579,3 +1591,140 @@
             (hash-set! db key e))
           #f)
         removed))))
+
+; --- hash / set helpers for Redis parity -----------------------------------
+
+; HSETNX key field value: set the field only when it is missing.
+; Returns 1 when the field was created, 0 otherwise.
+(define (store-hash-setnx! db key field val)
+  (let ((e (store-touch! db key)))
+    (if (and e (not (string=? (hash-ref e "t" "") "hash")))
+      #f
+      (let ((h (store-ensure-hash! db key)))
+        (if (not h)
+          #f
+          (if (hash-has-key? (hash-ref h "v" (hash)) field)
+            0
+            (begin
+              (store-hash-set! db key field val)
+              1)))))))
+
+; HSTRLEN key field: the length of the field's value, 0 when it is missing.
+(define (store-hash-strlen db key field)
+  (let ((e (store-touch! db key)))
+    (if (or (not e) (not (string=? (hash-ref e "t" "") "hash")))
+      0
+      (let ((v (hash-ref (hash-ref e "v" (hash)) field #f)))
+        (if v (string-length v) 0)))))
+
+; HINCRBYFLOAT key field delta: the new value, or #f when the value or the
+; delta is not a number.
+(define (store-hash-incr-float! db key field delta)
+  (let ((d (string->number delta)))
+    (if (not (number? d))
+      #f
+      (let ((e (store-touch! db key)))
+        (if (and e (not (string=? (hash-ref e "t" "") "hash")))
+          #f
+          (let ((cur (if e (hash-ref (hash-ref e "v" (hash)) field "") "0"))
+                (v (string->number cur)))
+            (if (not (number? v))
+              #f
+              (let ((out (number->string (+ v d))))
+                (store-hash-set! db key field out)
+                out))))))))
+
+; HRANDFIELD key [count]: a field (or count fields) at random.
+(define (store-hash-randfield db key count)
+  (let ((e (store-touch! db key)))
+    (if (or (not e) (not (string=? (hash-ref e "t" "") "hash")))
+      (list)
+      (let ((ks (hash-keys (hash-ref e "v" (hash))))
+            (n (length ks)))
+        (if (= n 0)
+          (list)
+          (let ((out (list))
+                (i 0)
+                (take (if (> count 0) count n)))
+            (while (lambda () (< i take)) (lambda ()
+              (set! out (cons (list-ref ks (modulo (current-time-ms) n)) out))
+              (set! i (+ i 1))))
+            (reverse out)))))))
+
+; SMOVE source destination member: move a member between sets.
+; Returns 1 when the member was moved, 0 otherwise.
+(define (store-set-move! db src dst member)
+  (let ((e (store-touch! db src)))
+    (if (or (not e) (not (string=? (hash-ref e "t" "") "set")))
+      0
+      (if (not (set-member? (hash-ref e "v" (list)) member))
+        0
+        (begin
+          (store-srem db src (list member))
+          (store-sadd! db dst (list member))
+          1)))))
+
+; SINTER / SUNION key...: the intersection or the union of the sets.
+; The intersection keeps the members of the first set that are in every
+; other set; the union adds the members of the other sets that the first
+; one does not have.
+(define (store-set-binary db keys mode)
+  (let ((first (store-smembers db (car keys)))
+        (rest (cdr keys)))
+    (if (string=? mode "inter")
+      (let ((out (list))
+            (xs first))
+        (while (lambda () (pair? xs))
+          (lambda ()
+            (let ((m (car xs))
+                  (found #t)
+                  (ks rest))
+              (while (lambda () (and (pair? ks) found))
+                (lambda ()
+                  (if (not (store-sismember db (car ks) m))
+                    (set! found #f)
+                    #f)
+                  (set! ks (cdr ks))))
+              (if found
+                (set! out (cons m out))))
+            (set! xs (cdr xs))))
+        (reverse out))
+      (let ((out (list))
+            (seen (list))
+            (xs first))
+        (while (lambda () (pair? xs))
+          (lambda ()
+            (set! out (cons (car xs) out))
+            (set! seen (cons (car xs) seen))
+            (set! xs (cdr xs))))
+        (let ((ks rest))
+          (while (lambda () (pair? ks))
+            (lambda ()
+              (let ((ms (store-smembers db (car ks)))
+                    (xs ms))
+                (while (lambda () (pair? xs))
+                  (lambda ()
+                    (if (not (member (car xs) seen))
+                      (begin
+                        (set! out (cons (car xs) out))
+                        (set! seen (cons (car xs) seen)))
+                      #f)
+                    (set! xs (cdr xs))))
+              (set! ks (cdr ks)))))
+        (reverse out))))))
+
+; ZRANGESTORE destination source min max: store the members in the score
+; range into another zset. Returns the number of members stored.
+(define (store-zrangestore db dest src min max)
+  (let ((ms (store-zrangebyscore db src min max 0 0))
+        (out (list))
+        (xs ms))
+    (while (lambda () (pair? xs)) (lambda ()
+      (set! out (cons (list (car (car xs)) (car (cdr (car xs)))) out))
+      (set! xs (cdr xs))))
+    (store-del! db (list dest))
+    (if (null? out)
+      0
+      (begin
+        (store-zadd! db dest (reverse out))
+        (length out)))))
