@@ -57,13 +57,34 @@
                     (begin (set! quit #t) (set! done #t))))))))))
     (list (if (>= pos n) "" (substring buf pos n)) quit)))
 
+; Wait for the next chunk from a client.
+;
+; tcp-recv blocks the whole OS worker thread for up to the socket's
+; SO_RCVTIMEO (10 s on an accepted socket), so an idle client parked the
+; worker for ten seconds AND the recv timeout came back as EOF, which
+; closed the connection — Redis keeps idle clients open.
+;
+; tcp-recv-timeout polls first, so a short deadline returns 'timeout
+; without closing anything. On a timeout we yield the fiber, which lets
+; the scheduler run the other clients instead of blocking this worker.
+(define (client-recv sock)
+  (let ((r (tcp-recv-timeout sock 65536 50)))
+    (cond
+      ((not r) #f)                    ; EOF or error -> close
+      ((eq? r 'timeout) 'timeout)     ; nothing yet: yield and retry
+      ((string? r) r)
+      (else #f))))
+
 (define (serve-client sock)
   (let ((buf "")
         (alive #t))
     (while (lambda () alive)
       (lambda ()
-        (let ((chunk (tcp-recv sock 65536)))
+        (let ((chunk (client-recv sock)))
           (cond
+            ((eq? chunk 'timeout)
+             ; nothing pending yet: hand the worker back to the scheduler
+             (fiber:yield))
             ((not (string? chunk))
              (set! alive #f))
             ((= (string-length chunk) 0)
