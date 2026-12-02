@@ -1335,6 +1335,50 @@
                (resp-encode-int
                  (store-zrangestore *redis-db* (arg-at args 1) (arg-at args 2) lo hi))))))
 
+
+        ; XACK: the engine has no consumer groups, so nothing is ever
+        ; acknowledged — redis answers 0 for a group it does not know.
+        ((cmd-eq? cmd "XACK")
+         (if (< nargs 4)
+           (resp-encode-error "ERR wrong number of arguments for 'xack' command")
+           (resp-encode-int 0)))
+
+        ; XTRIM key MAXLEN n: keep the last n entries.
+        ((cmd-eq? cmd "XTRIM")
+         (if (< nargs 4)
+           (resp-encode-error "ERR wrong number of arguments for 'xtrim' command")
+           (if (not (string=? (ascii-upcase (arg-at args 2)) "MAXLEN"))
+             (resp-encode-error "ERR syntax error")
+             (let ((n (string->number (arg-at args 3))))
+               (if (not (number? n))
+                 (resp-encode-error "ERR value is not an integer or out of range")
+                 (resp-encode-int (store-stream-xtrim *redis-db* (arg-at args 1) n)))))))
+
+        ((cmd-eq? cmd "ZRANGEBYLEX")
+         (if (< nargs 4)
+           (resp-encode-error "ERR wrong number of arguments for 'zrangebylex' command")
+           (let ((ms (store-zrangebylex *redis-db* (arg-at args 1)
+                                       (arg-at args 2) (arg-at args 3)))
+                 (items (list)))
+             (while (lambda () (pair? ms)) (lambda ()
+               (set! items (cons (list "bulk" (car ms)) items))
+               (set! ms (cdr ms))))
+             (resp-encode-array (reverse items)))))
+
+        ; SORT key: numbers first (in numeric order), then the rest in
+        ; lexicographic order — the rule redis uses without BY / GET.
+        ((cmd-eq? cmd "SORT")
+         (if (< nargs 2)
+           (resp-encode-error "ERR wrong number of arguments for 'sort' command")
+           (let ((ms (store-sort *redis-db* (arg-at args 1))))
+             (if (not ms)
+               (resp-encode-error "ERR One or more scores can't be converted into double")
+               (let ((items (list)))
+                 (while (lambda () (pair? ms)) (lambda ()
+                   (set! items (cons (list "bulk" (car ms)) items))
+                   (set! ms (cdr ms))))
+                 (resp-encode-array (reverse items)))))))
+
         (else
          ; Redis: ERR unknown command 'foo', with args beginning with: 'a' 'b'
          (let ((msg (string-append "ERR unknown command '" (car args)

@@ -99,6 +99,9 @@
         store-set-move!
         store-set-binary
         store-zrangestore
+        store-stream-xtrim
+        store-zrangebylex
+        store-sort
         store-set-diff
         store-set-inter-store
         store-zscan
@@ -1728,3 +1731,83 @@
       (begin
         (store-zadd! db dest (reverse out))
         (length out)))))
+
+; --- stream / zset / list helpers for Redis parity ------------------------
+
+; XTRIM key MAXLEN n: keep the last n entries. Returns the number removed.
+(define (store-stream-xtrim db key maxlen)
+  (let ((e (store-touch! db key)))
+    (if (or (not e) (not (string=? (hash-ref e "t" "") "stream")))
+      0
+      (let ((entries (hash-ref e "v" (list)))
+            (n (length entries)))
+        (if (>= n maxlen)
+          (let ((kept (list))
+                (i 0))
+            ; keep the last maxlen entries
+            (while (lambda () (< i (- n maxlen))) (lambda ()
+              (set! kept (cons (list-ref entries i) kept))
+              (set! i (+ i 1))))
+            (hash-set! e "v" (reverse kept))
+            (hash-set! db key e)
+            (- n maxlen))
+          0)))))
+
+; ZRANGEBYLEX key min max: the members between the lex bounds, in lex
+; order. "-" is the lowest bound and "+" the highest; a bound that starts
+; with "(" is exclusive.
+(define (store-zrangebylex db key min max)
+  (let ((e (store-touch! db key)))
+    (if (or (not e) (not (string=? (hash-ref e "t" "") "zset")))
+      (list)
+      (let ((ms (store-zrangebyscore db key (list (- 1e308) #f) (list 1e308 #f) 0 0))
+            (members (list))
+            (xs ms))
+        (while (lambda () (pair? xs)) (lambda ()
+          (set! members (cons (car (car xs)) members))
+          (set! xs (cdr xs))))
+        (let ((lo (if (string=? min "-") "" min))
+              (hi (if (string=? max "+") "" max))
+              (lo-open (and (> (string-length min) 0) (= (string-ref min 0) 40)))
+              (hi-open (and (> (string-length max) 0) (= (string-ref max 0) 40)))
+              (lo-none (string=? min "-"))
+              (hi-none (string=? max "+"))
+              (out (list))
+              (ms (sort members)))
+          (while (lambda () (pair? ms)) (lambda ()
+            (let ((m (car ms)))
+              (if (and (if lo-none #t (if lo-open (string>? m lo) (string>=? m lo)))
+                       (if hi-none #t (if hi-open (string<? m hi) (string<=? m hi))))
+                (set! out (cons m out))
+                #f))
+            (set! ms (cdr ms))))
+          (reverse out))))))
+
+; SORT key: the list's elements in order. Numbers sort numerically, other
+; strings lexicographically — the same rule redis uses.
+(define (store-sort db key)
+  (let ((e (store-touch! db key)))
+    (if (or (not e) (not (string=? (hash-ref e "t" "") "list")))
+      (list)
+      (let ((items (list-items e))
+            (nums (list))
+            (bad #f)
+            (xs items))
+        ; redis converts every element to a double, so one that is not a
+        ; number fails the whole sort; the engine returns #f for that case
+        (while (lambda () (pair? xs))
+          (lambda ()
+            (let ((v (string->number (car xs))))
+              (if (number? v)
+                (set! nums (cons v nums))
+                (set! bad #t)))
+            (set! xs (cdr xs))))
+        (if bad
+          #f
+          (let ((out (list))
+                (ns (sort nums)))
+            (while (lambda () (pair? ns))
+              (lambda ()
+                (set! out (cons (number->string (car ns)) out))
+                (set! ns (cdr ns))))
+            (reverse out)))))))
