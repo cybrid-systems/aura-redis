@@ -145,3 +145,57 @@ Added `flat` / `hot_cold` layouts with quiescent `ar_core_set_layout` migrate. N
 ### Iteration 7 stretch — plugin live-reload (2026-09-22 Asia/Shanghai)
 
 `PLUGIN` / `ar_core_load_evict_plugin` swaps eviction `.so` under concurrent SET/GET without closing the listen fd. Evidence: `tests/test_plugin_reload.py` (control socket survives; new clients connect; worker errors=0; `reloads>=4`). Not a memtier gate change.
+### Iteration — RESP protocol parity + pure-Aura engine profile (2026-12-03)
+
+**redis-benchmark, 20k SET+GET, 50 clients, loopback** (`redis-benchmark 8.0.2`):
+
+| server | SET rps | GET rps |
+|---|---|---|
+| redis 8.0.2 (stock) | 250,000 | 363,636 |
+| aura-redis native C plane | 384,615 | 384,615 |
+| aura-redis pure-Aura engine | 2,100 | 2,525 |
+
+The native plane beats stock redis on both loops. The pure-Aura engine is
+~100x behind — the gap is the interpreter, not the protocol.
+
+**Pure-Aura engine profile** (`aura-perf diagnose -- aura perf_harness.aura`,
+20 rounds over a pipelined buffer):
+
+```
+47.3%  aura::compiler::LockedStringHeap::index_slot_locked
+48.2%  (the string-heap mint that precedes it)
+```
+
+The string heap dominates the engine's request path.
+
+**Finding: memory allocated inside a spawned fiber is never reclaimed.**
+
+Measured with the pure-Aura server (fiber-per-client), one connection:
+
+| workload | RSS before | RSS after | per request |
+|---|---|---|---|
+| 20k PING | 56168 kB | 58728 kB | 130 B |
+| 5k PING (5k connections) | 58728 kB | 61040 kB | 460 B |
+
+Isolated repro — the same loop in the main fiber is reclaimed, in a
+`fiber:spawn` body it is not, and yielding does not help:
+
+| loop runs in | RSS after 300k iterations |
+|---|---|
+| main fiber | 47.8 MB |
+| `fiber:spawn` body | 185 MB |
+| `fiber:spawn` body, `fiber:yield` each 1000 | 191 MB |
+
+The memory stays resident after the fiber exits. Every allocation kind leaks
+the same way (`string-append` 197 MB, `number->string` 126 MB, `cons` 72 MB).
+Filed upstream: <https://github.com/cybrid-systems/aura/issues/5729>.
+
+**Mitigation:** `AURA_REDIS_SYNC=1` (sequential accept->serve, no
+`fiber:spawn`) cuts the server's leak from 130 B/request to 10 B/request, at
+the cost of serving one client at a time. The native C plane does not leak.
+
+**Protocol work this iteration:** the pure-Aura engine had no inline-command
+support, so redis-benchmark's opening inline `PING` was rejected and every run
+died with `ERR empty command`. Both engines now parse requests with Redis's
+exact grammar and error text — see `tests/test_protocol_diff.py` (27 cases,
+byte-identical to stock redis) and `scripts/run-protocol-diff.sh`.

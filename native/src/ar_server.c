@@ -2116,6 +2116,9 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
       }
       AR_CFG_ADD("bind", "%s",
                  core->bind_addr[0] ? core->bind_addr : "127.0.0.1");
+      /* No periodic RDB schedule and no AOF — report what the server does. */
+      AR_CFG_ADD("save", "%s", "");
+      AR_CFG_ADD("appendonly", "%s", "no");
       {
         char vbuf[32];
         snprintf(vbuf, sizeof(vbuf), "%d", core->maxclients);

@@ -7,6 +7,12 @@
 ; Port comes from AURA_REDIS_PORT (Aura CLI treats bare args as program files).
 ; Set AURA_REDIS_SYNC=1 to force sequential accept→serve (no fiber:spawn).
 ;
+; AURA_REDIS_SYNC=1 also cuts the memory leak: memory allocated inside a
+; spawned fiber is never reclaimed by the Aura runtime (upstream issue
+; cybrid-systems/aura#5729), so the fiber-per-client mode leaks ~130 bytes
+; per request and the sequential mode leaks ~10. Measured in
+; docs/perf-log.md; the C data plane does not leak.
+;
 ; Worker count: run this on the DEFAULT Aura worker count (the "Soft Ready"
 ; profile uses one worker). The store is one shared hash mutated by every
 ; client fiber, with no lock, so --worker-threads=N (>1) lets two worker

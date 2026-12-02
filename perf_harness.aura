@@ -23,8 +23,8 @@
     (while (lambda () (< i n))
       (lambda ()
         (if (= 0 (modulo i 2))
-            (set! buf (string-append buf "*3\r\n$3\r\nSET\r\n$8\r\nbench:key\r\n$3\r\nval\r\n"))
-            (set! buf (string-append buf "*2\r\n$3\r\nGET\r\n$8\r\nbench:key\r\n")))
+            (set! buf (string-append buf "*3\r\n$3\r\nSET\r\n$9\r\nbench:key\r\n$3\r\nval\r\n"))
+            (set! buf (string-append buf "*2\r\n$3\r\nGET\r\n$9\r\nbench:key\r\n")))
         (set! i (+ i 1))))
     buf))
 
