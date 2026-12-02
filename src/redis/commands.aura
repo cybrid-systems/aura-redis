@@ -517,6 +517,29 @@
                      (set! ms (cdr ms))))
                  (resp-encode-array (reverse items)))))))
 
+        ; ZPOPMIN / ZPOPMAX key [count] -> flat [member, score, ...] array.
+        ((or (cmd-eq? cmd "ZPOPMIN") (cmd-eq? cmd "ZPOPMAX"))
+         (let ((count 1)
+               (bad #f))
+           (if (= nargs 3)
+             (let ((c (string->number (arg-at args 2))))
+               (if (or (not (number? c)) (< c 0))
+                 (set! bad #t)
+                 (set! count c))))
+           (cond
+             ((< nargs 2)
+              (resp-encode-error "ERR wrong number of arguments for 'zpopmin' command"))
+             (bad
+              (resp-encode-error "ERR value is out of range, must be positive"))
+             (else
+              (let ((pairs (store-zpop *redis-db* (arg-at args 1) count (cmd-eq? cmd "ZPOPMIN")))
+                    (items (list)))
+                (while (lambda () (pair? pairs))
+                  (lambda ()
+                    (set! items (cons (list "bulk" (car pairs)) items))
+                    (set! pairs (cdr pairs))))
+                (resp-encode-array (reverse items)))))))
+
         ; ---------- SET ----------
         ((cmd-eq? cmd "SADD")
          (if (< nargs 3)

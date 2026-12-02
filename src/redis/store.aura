@@ -45,6 +45,7 @@
         store-zrem
         store-zcard
         store-zrange
+        store-zpop
         store-sadd!
         store-srem
         store-sismember
@@ -592,6 +593,44 @@
 ; ---------- SET (unordered unique members) ----------
 ; Entry "v" holds the member list; membership is a linear scan, so sets
 ; here are small-cardinality by design (the C data plane is the big one).
+
+; ZPOPMIN / ZPOPMAX key [count] -> flat [member, score, ...] pairs.
+; The member list is sorted ascending, so the minimum is at the front and the
+; maximum at the back. count 0 pops nothing (Redis 7+); a count above the
+; member count pops everything.
+(define (store-zpop db key count from-min)
+  (let ((e (store-touch! db key)))
+    (if (or (not e) (not (string=? (hash-ref e "t" "") "zset")))
+      (list)
+      (let ((sorted (hash-ref e "v" (list)))
+            (n (length sorted))
+            (k (if (< count 0) 1 count)))
+        (if (> k n) (set! k n))
+        (if (<= k 0)
+          (list)
+          (let ((popped (list))
+                (kept (list))
+                (i 0)
+                (rr sorted))
+            (while (lambda () (pair? rr))
+              (lambda ()
+                (if (if from-min (< i k) (>= i (- n k)))
+                  (begin
+                    ; cons member then score, so the final reverse gives
+                    ; [member, score, member, score, ...]
+                    (set! popped (cons (car (car rr)) popped))
+                    (set! popped (cons (number->string (car (cdr (car rr)))) popped)))
+                  (set! kept (cons (car rr) kept)))
+                (set! i (+ i 1))
+                (set! rr (cdr rr))))
+            (set! kept (reverse kept))
+            (set! popped (reverse popped))
+            (if (= (length kept) 0)
+              (hash-remove! db key)
+              (begin
+                (hash-set! e "v" kept)
+                (hash-set! db key e)))
+            popped))))))
 
 (define (store-ensure-set! db key)
   (let ((e (hash-ref db key #f)))

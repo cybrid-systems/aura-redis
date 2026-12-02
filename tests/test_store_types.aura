@@ -68,6 +68,21 @@
   (store-set-string! db "str" "v" 0)
   (check "zadd wrongtype" (store-zadd! db "str" (list (list "m" 1))) #f))
 
+(display "test_store_types: ZPOP\n")
+(let ((db (store-new)))
+  (store-zadd! db "z" (list (list "m1" 1) (list "m2" 2) (list "m3" 3)))
+  ; store-zpop returns flat [member, score, ...] pairs
+  (check "zpopmin 1" (store-zpop db "z" 1 #t) (list "m1" "1"))
+  (check "zcard after zpopmin" (store-zcard db "z") 2)
+  (check "zpopmax 1" (store-zpop db "z" 1 #f) (list "m3" "3"))
+  (check "zcard after zpopmax" (store-zcard db "z") 1)
+  (check "zpop count 0" (store-zpop db "z" 0 #t) (list))
+  (check "zcard after count 0" (store-zcard db "z") 1)
+  (check "zpop all" (store-zpop db "z" 5 #t) (list "m2" "2"))
+  (check "zcard after draining" (store-zcard db "z") 0)
+  (check "zpop missing" (store-zpop db "nokey" 1 #t) (list))
+  (check "zpop wrongtype" (store-zpop db "str" 1 #t) (list)))
+
 (display "test_store_types: LIST RANGE\n")
 (let ((db (store-new)))
   (store-list-push! db "l" "a" #f)
