@@ -22,6 +22,11 @@ echo "=== ci-prod: Aura FFI typed ==="
 echo "=== ci-prod: Aura TCP typed ==="
 ./scripts/run-aura-tcp-tests.sh
 
+echo "=== ci-prod: Aura source parens ==="
+for f in src/redis/resp.aura src/redis/store.aura src/redis/commands.aura src/redis/server.aura; do
+  python3 scripts/check-aura-parens.py "$f"
+done
+
 echo "=== ci-prod: Aura pure-engine store suites ==="
 ./scripts/run-aura-engine-tests.sh
 

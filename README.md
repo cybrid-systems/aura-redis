@@ -13,7 +13,8 @@ Pinned Aura revision: [`b0c6b3555e4287c8807b019a8b9316ee94c988b6`](https://githu
 Detailed design: [`docs/architecture.md`](docs/architecture.md)  
 Iteration plan: [`docs/iteration-plan.md`](docs/iteration-plan.md)  
 **Production plan (P0–P3):** [`docs/production-plan.md`](docs/production-plan.md) ← **active ship track**  
-Command contract (C data plane): [`docs/commands.md`](docs/commands.md)  
+Command contract (C data plane): [`docs/commands.md`](docs/commands.md)
+- Aura language traps hit here: [`docs/aura-traps.md`](docs/aura-traps.md)  
 **MVP plan (M0–M5):** [`docs/mvp-plan.md`](docs/mvp-plan.md) (done)  
 High-ROI M6–M12: [`docs/high-roi-iterations.md`](docs/high-roi-iterations.md) (done)  
 Runtime mutation exploration: [`docs/runtime-mutation-explore.md`](docs/runtime-mutation-explore.md)
@@ -185,7 +186,8 @@ Run: `python3 scripts/bench.py --port 16379 -n 300 --pipeline 30`
 The table lists the **pure-Aura engine** (`AURA_REDIS_ENGINE=aura`,
 `src/redis/commands.aura`) — 93 commands. The native C plane
 (`native/src/ar_server.c`) has its own contract, wider in the server
-commands: [`docs/commands.md`](docs/commands.md).
+commands: [`docs/commands.md`](docs/commands.md)
+- Aura language traps hit here: [`docs/aura-traps.md`](docs/aura-traps.md).
 
 | Command | Status | Notes |
 |---------|--------|-------|
