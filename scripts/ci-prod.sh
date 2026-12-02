@@ -27,6 +27,9 @@ for f in src/redis/resp.aura src/redis/store.aura src/redis/commands.aura src/re
   python3 scripts/check-aura-parens.py "$f"
 done
 
+echo "=== ci-prod: pure-Aura engine soak ==="
+python3 tests/test_prod_aura_soak.py --clients 10 --ops 50
+
 echo "=== ci-prod: Aura pure-engine store suites ==="
 ./scripts/run-aura-engine-tests.sh
 
