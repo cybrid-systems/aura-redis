@@ -157,39 +157,51 @@ def while_forms(lines):
         yield i, args
 
 
+def clause_extent(lines, d, starts, k):
+    """The last line of clause k: the one where the depth returns to its start."""
+    i = starts[k]
+    end = starts[k + 1] if k + 1 < len(starts) else len(lines)
+    want = d[i][0]
+    for j in range(i, end):
+        if d[j][1] == want and j > i:
+            return j, want
+    return None, want
+
+
 def main() -> int:
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     fix = "--fix" in sys.argv
     path = args[0]
     lines = open(path).read().split("\n")
-    d = depths(lines)
-    starts = clause_starts(lines)
     bad = 0
-    for k, i in enumerate(starts):
-        end = starts[k + 1] if k + 1 < len(starts) else len(lines)
-        want = d[i][0]
-        # the clause's last line is the one where the depth returns to want
-        last = None
-        for j in range(i, end):
-            if d[j][1] == want and j > i:
-                last = j
+    for _round in range(40):
+        d = depths(lines)
+        starts = clause_starts(lines)
+        changed = False
+        for k, i in enumerate(starts):
+            last, want = clause_extent(lines, d, starts, k)
+            if last is None:
+                continue
+            if d[last][1] != want:
+                bad += 1
+                print(f"{path}:{i+1}: clause ends at depth {d[last][1]}, expected {want}")
+                if fix:
+                    m = re.match(r"^(.*?)(\)+)$", lines[last])
+                    if m:
+                        head, closes = m.groups()
+                        need = len(closes) + (want - d[last][1])
+                        if need < 0:
+                            print("  cannot fix: too many parens")
+                        else:
+                            lines[last] = head + ")" * need
+                            print(f"  fixed line {last+1}: {len(closes)} -> {need} parens")
+                            changed = True
                 break
-        if last is None:
-            continue
-        if d[last][1] != want:
-            bad += 1
-            print(f"{path}:{i+1}: clause ends at depth {d[last][1]}, expected {want}")
-            if fix:
-                # rewrite the trailing parens of the clause's last line
-                m = re.match(r"^(.*?)(\)+)$", lines[last])
-                if m:
-                    head, closes = m.groups()
-                    need = len(closes) + (want - d[last][1])
-                    if need < 0:
-                        print(f"  cannot fix: too many parens")
-                    else:
-                        lines[last] = head + ")" * need
-                        print(f"  fixed line {last+1}: {len(closes)} -> {need} parens")
+        if not changed:
+            break
+        if fix and changed:
+            open(path, "w").write("\n".join(lines))
+    d = depths(lines)
     if fix and bad:
         open(path, "w").write("\n".join(lines))
     # a (define ...) that is not at the top level is a definition nested in

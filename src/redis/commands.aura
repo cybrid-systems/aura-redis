@@ -165,6 +165,28 @@
         (let ((v (string->number s)))
           (if (number? v) (list v #f) #f))))))
 
+
+; Redis checks the SET expiry before anything else: a value that is not a
+; number and a non-positive one have their own messages.
+(define (set-expiry-error args)
+  (let ((i 3)
+        (err #f)
+        (n (length args)))
+    (while (lambda () (and (< i n) (not err)))
+      (lambda ()
+        (let ((o (ascii-upcase (arg-at args i))))
+          (if (or (string=? o "EX") (string=? o "PX"))
+            (let ((raw (arg-at args (+ i 1))))
+              (if (not raw)
+                #f                      ; a missing value is a syntax error
+                (let ((v (string->number raw)))
+                  (if (number? v)
+                    (if (<= v 0) (set! err "ERR invalid expire time in 'set' command") #f)
+                    (set! err "ERR value is not an integer or out of range")))))
+            #f))
+        (set! i (+ i 1)))))
+    err)
+
 (define (parse-set-opts args)
   ; Returns (list value expire-at-ms nx xx keepttl get?)
   ; expire-at 0 means none; nx/xx/keepttl/get? are #t/#f
@@ -278,7 +300,10 @@
         ((cmd-eq? cmd "SET")
          (if (< nargs 3)
            (resp-encode-error "ERR wrong number of arguments for 'set' command")
-           (let ((opts (parse-set-opts args)))
+           (let ((expiry-err (set-expiry-error args)))
+             (if expiry-err
+               (resp-encode-error expiry-err)
+               (let ((opts (parse-set-opts args)))
              (if (not opts)
                (resp-encode-error "ERR syntax error")
                (let ((val (list-ref opts 0))
@@ -303,7 +328,7 @@
                         (store-set-string! *redis-db* key val deadline)
                         (if get?
                           (resp-encode (if old (list "bulk" old) (list "null")))
-                          *RESP-OK*))))))))))
+                          *RESP-OK*))))))))))))
 
         ((cmd-eq? cmd "SETEX")
          (if (< nargs 4)
@@ -970,10 +995,12 @@
            (let ((off (string->number (arg-at args 2))))
              (if (not (number? off))
                (resp-encode-error "ERR value is not an integer or out of range")
-               (let ((r (store-setrange! *redis-db* (arg-at args 1) off (arg-at args 3))))
-                 (if (< r 0)
-                   (resp-encode-error "WRONGTYPE Operation against a key holding the wrong kind of value")
-                   (resp-encode-int r)))))))
+               (if (< off 0)
+                 (resp-encode-error "ERR offset is out of range")
+                 (let ((r (store-setrange! *redis-db* (arg-at args 1) off (arg-at args 3))))
+                   (if (< r 0)
+                     (resp-encode-error "WRONGTYPE Operation against a key holding the wrong kind of value")
+                     (resp-encode-int r))))))))
 
         ; SUBSTR is the deprecated spelling of GETRANGE.
         ((cmd-eq? cmd "SUBSTR")
