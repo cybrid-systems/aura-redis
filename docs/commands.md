@@ -10,6 +10,29 @@ hashes, sets, zsets, streams and key commands that the byte-for-byte sweep
 
 ---
 
+## Command parity: the sweep and the fuzzer
+
+Two tests compare the reply bytes of both engines with stock redis:
+
+- `tests/test_command_sweep.py` — the fixed cases, one command each, with
+  the same setup on every server (`scripts/run-command-sweep.sh`).
+- `tests/test_command_fuzz.py` — the same surface with random arguments.
+  The keyspace is flushed before every round, so a difference is the
+  command's own doing and not a leftover from an earlier round. The replies
+  of the set commands are compared as sets: the order of the members is the
+  server's own business.
+
+The fuzzer found real gaps in both engines, all of them fixed: `SORT` of a
+missing key crashed the native plane, `SINTER`/`SUNION`/`SDIFF` were missing
+there, the scan commands took any cursor, `SETEX` took a non-positive expire
+time, the set and zset commands of the pure-Aura engine answered nil instead
+of WRONGTYPE, `LPOS` answered an empty array instead of nil, and `SCAN` was
+missing there.
+
+Both tests run in the CI (`scripts/ci-prod.sh` → `scripts/run-command-sweep.sh`).
+
+---
+
 ## Supported (implemented)
 
 | Command | Arity | Reply | Notes |
@@ -106,8 +129,10 @@ hashes, sets, zsets, streams and key commands that the byte-for-byte sweep
 | `ZINCRBY` | 4 | bulk | the new score |
 | `ZREVRANGE` | 4 | array | the members in descending score order |
 | `ZCOUNT` | 4 | integer | the members in the score range |
-| `ZRANGEBYLEX` | 4 | array | the members in lex order; `-`/`+` are the open ends |
+| `ZRANGEBYLEX` | 4 | array | the members in lex order; `-`/`+` are the open ends, the rest in brackets |
+| `ZREVRANGEBYLEX` | 4 | array | the members in the other order |
 | `ZREMRANGEBYSCORE` | 4 | integer | the members removed |
+| `ZREMRANGEBYRANK` | 4 | integer | the members removed, by rank |
 | `ZRANGESTORE` | 5 | integer | the members copied into another key |
 | `ZSCORE` | 3 | bulk/null | score string |
 | `ZREM` | ≥3 | integer | |
@@ -118,8 +143,11 @@ hashes, sets, zsets, streams and key commands that the byte-for-byte sweep
 | `SADD` | ≥3 | integer added | new members count; duplicates are no-ops |
 | `SMOVE` | 4 | integer 0/1 | move a member between two sets |
 | `SINTERSTORE` | ≥3 | integer | the intersection into a new set |
+| `SUNIONSTORE` / `SDIFFSTORE` | ≥3 | integer | the union / difference into a new set |
+| `SINTERCARD` | ≥3 | integer | how many members the sets have in common (`numkeys` first) |
 | `SREM` | ≥3 | integer | removed members count |
 | `SMEMBERS` | 2 | array | members in insertion order |
+| `SMISMEMBER` | ≥3 | array | 1 for every member that is in the set, 0 for the others |
 | `SISMEMBER` | 3 | 0/1 | |
 | `SCARD` | 2 | integer | |
 | `SPOP` | 2–3 | bulk/null | pops one member (insertion order) or the named one; propagates as `SREM` so replicas stay in step |

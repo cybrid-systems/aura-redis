@@ -278,6 +278,23 @@ static int parse_score_bound(const char* p, size_t n, double* out,
   return parse_double(p, n, out);
 }
 
+/* A decimal number: the whole string has to be digits, like redis asks.
+ * Returns 1 and fills out when the text is a number. */
+static int parse_i64(const char* p, size_t len, int64_t* out) {
+  if (!p || len == 0 || len >= 32)
+    return 0;
+  char buf[32];
+  memcpy(buf, p, len);
+  buf[len] = '\0';
+  char* end = NULL;
+  errno = 0;
+  long long v = strtoll(buf, &end, 10);
+  if (errno != 0 || !end || *end != '\0')
+    return 0;
+  *out = (int64_t)v;
+  return 1;
+}
+
 static int cmd_eq(const char* a, size_t alen, const char* lit) {
   size_t n = strlen(lit);
   if (alen != n)
@@ -1139,7 +1156,8 @@ static int config_set_ok(ArCore* core, ArConn* c) {
  *
  * The members of every key are collected first; a key that holds another
  * type is a wrong type, a key that is missing contributes an empty set.
- * The result keeps the order of the first set, like redis.
+ * SINTER and SDIFF keep the order of the first set, SUNION the order of
+ * the sets in the order they come in.
  *
  * Returns 0 on success (the caller frees the members), -1 for a wrong type
  * and -2 when the allocation failed.
@@ -1167,7 +1185,8 @@ static int set_op_collect(ArCore* core, const char* op, Arg* argv, int argc,
     char** v = NULL;
     size_t* l = NULL;
     int n = 0;
-    int got = ar_set_smembers(core, argv[i + 1].p, argv[i + 1].len, &v, &l, &n, &wt);
+    int got =
+        ar_set_smembers(core, argv[i + 1].p, argv[i + 1].len, &v, &l, &n, &wt);
     if (wt || got < 0) {
       rc = -1;
       free(v);
@@ -1181,38 +1200,58 @@ static int set_op_collect(ArCore* core, const char* op, Arg* argv, int argc,
   if (rc == 0) {
     int inter = strcmp(op, "sinter") == 0;
     int diff = strcmp(op, "sdiff") == 0;
-    int cap = counts[0];
+    /* the result holds at most every member of every set */
+    int cap = 0;
+    for (int i = 0; i < nkeys; ++i)
+      cap += counts[i];
     char** out = (char**)calloc((size_t)(cap ? cap : 1), sizeof(char*));
     size_t* outlens = (size_t*)calloc((size_t)(cap ? cap : 1), sizeof(size_t));
     int nout = 0;
     if (!out || !outlens) {
       rc = -2;
+      free(out);
+      free(outlens);
     } else {
-      for (int i = 0; i < counts[0]; ++i) {
-        int in_all = 1;
-        int in_none = 0;
-        for (int k = 1; k < nkeys; ++k) {
-          int found = 0;
-          for (int j = 0; j < counts[k]; ++j) {
-            if (lens[k][j] == lens[0][i] &&
-                memcmp(vals[k][j], vals[0][i], lens[0][i]) == 0) {
-              found = 1;
-              break;
+      /* SINTER and SDIFF walk the first set, SUNION walks all of them */
+      int walk = (inter || diff) ? 1 : nkeys;
+      for (int i = 0; i < walk; ++i) {
+        for (int j = 0; j < counts[i]; ++j) {
+          int in_all = 1;
+          int in_none = 0;
+          for (int k = 0; k < nkeys; ++k) {
+            if (k == i)
+              continue;
+            /* the union only looks at the sets before this one */
+            if (!inter && !diff && k > i)
+              continue;
+            int found = 0;
+            for (int m = 0; m < counts[k]; ++m) {
+              if (lens[k][m] == lens[i][j] &&
+                  memcmp(vals[k][m], vals[i][j], lens[i][j]) == 0) {
+                found = 1;
+                break;
+              }
             }
+            if (found)
+              in_none = 1;
+            else
+              in_all = 0;
           }
-          if (found)
-            in_none = 1;
+          int keep;
+          if (inter)
+            keep = in_all;      /* in every set */
+          else if (diff)
+            keep = !in_none;    /* in the first set only */
           else
-            in_all = 0;
+            keep = !in_none;    /* in the union only once */
+          if (!keep)
+            continue;
+          out[nout] = ar_xmemdup(vals[i][j], lens[i][j]);
+          if (!out[nout])
+            break;
+          outlens[nout] = lens[i][j];
+          nout++;
         }
-        int keep = inter ? (in_all || nkeys == 1) : (diff ? !in_none : 1);
-        if (!keep)
-          continue;
-        out[nout] = ar_xmemdup(vals[0][i], lens[0][i]);
-        if (!out[nout])
-          break;
-        outlens[nout] = lens[0][i];
-        nout++;
       }
       *outp = out;
       *outlensp = outlens;
@@ -1646,16 +1685,10 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
     /* GETRANGE key start end — negative indexes count from the end. */
     if (argc != 4)
       return reply_err(c, "ERR wrong number of arguments for 'getrange' command");
-    char sbuf[32], ebuf[32];
-    if (argv[2].len == 0 || argv[2].len >= sizeof(sbuf) || argv[3].len == 0 ||
-        argv[3].len >= sizeof(ebuf))
+    int64_t start = 0, stop = 0;
+    if (!parse_i64(argv[2].p, argv[2].len, &start) ||
+        !parse_i64(argv[3].p, argv[3].len, &stop))
       return reply_err(c, "ERR value is not an integer or out of range");
-    memcpy(sbuf, argv[2].p, argv[2].len);
-    sbuf[argv[2].len] = '\0';
-    memcpy(ebuf, argv[3].p, argv[3].len);
-    ebuf[argv[3].len] = '\0';
-    int64_t start = (int64_t)atoll(sbuf);
-    int64_t stop = (int64_t)atoll(ebuf);
     const char* v = NULL;
     size_t vl = 0;
     int gr = get_ptr(core, argv[1].p, argv[1].len, &v, &vl);
@@ -3478,16 +3511,10 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
     /* SUBSTR is the deprecated spelling of GETRANGE. */
     if (argc != 4)
       return reply_err(c, "ERR wrong number of arguments for 'substr' command");
-    char sbuf[32], ebuf[32];
-    if (argv[2].len == 0 || argv[2].len >= sizeof(sbuf) || argv[3].len == 0 ||
-        argv[3].len >= sizeof(ebuf))
+    int64_t start = 0, stop = 0;
+    if (!parse_i64(argv[2].p, argv[2].len, &start) ||
+        !parse_i64(argv[3].p, argv[3].len, &stop))
       return reply_err(c, "ERR value is not an integer or out of range");
-    memcpy(sbuf, argv[2].p, argv[2].len);
-    sbuf[argv[2].len] = '\0';
-    memcpy(ebuf, argv[3].p, argv[3].len);
-    ebuf[argv[3].len] = '\0';
-    int64_t start = (int64_t)atoll(sbuf);
-    int64_t stop = (int64_t)atoll(ebuf);
     const char* v = NULL;
     size_t vl = 0;
     int gr = get_ptr(core, argv[1].p, argv[1].len, &v, &vl);
@@ -3806,10 +3833,124 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   }
 
   /* ---- parity commands: zset lex / range, xtrim, object ---- */
+  if (cmd_eq(cmd, clen, "zrevrangebylex")) {
+    /* ZREVRANGEBYLEX key max min — the members in the other order */
+    if (argc != 4)
+      return reply_err(
+          c, "ERR wrong number of arguments for 'zrevrangebylex' command");
+    int wt = 0;
+    ArZSet* z = ar_zset_get(core, argv[1].p, argv[1].len, &wt);
+    if (wt)
+      return reply_err(
+          c, "WRONGTYPE Operation against a key holding the wrong kind of value");
+    const char* hib = argv[2].p;
+    size_t hil = argv[2].len;
+    const char* lob = argv[3].p;
+    size_t lol = argv[3].len;
+    /* the bounds are checked before the brackets are taken off */
+    {
+      const char* bounds[2];
+      size_t blens[2];
+      bounds[0] = argv[3].p;
+      blens[0] = argv[3].len;
+      bounds[1] = argv[2].p;
+      blens[1] = argv[2].len;
+      for (int bi = 0; bi < 2; ++bi) {
+        const char* bp = bounds[bi];
+        size_t bl = blens[bi];
+        if (bl == 0)
+          return reply_err(c, "ERR min or max not valid string range item");
+        /* the open ends: "-" for the min, "+" for the max */
+        if (bl == 1 && ((bi == 0 && bp[0] == '-') || (bi == 1 && bp[0] == '+')))
+          continue;
+        /* the rest has to be in brackets, like redis wants it */
+        if (bp[0] != '(' && bp[0] != '[')
+          return reply_err(c, "ERR min or max not valid string range item");
+        bp++;
+        bl--;
+        if (bl == 0)
+          return reply_err(c, "ERR min or max not valid string range item");
+      }
+    }
+    int loex = 0, hiex = 0;
+    if (lol && (lob[0] == '(' || lob[0] == '[')) {
+      if (lob[0] == '(')
+        loex = 1;
+      lob++;
+      lol--;
+    }
+    if (hil && (hib[0] == '(' || hib[0] == '[')) {
+      if (hib[0] == '(')
+        hiex = 1;
+      hib++;
+      hil--;
+    }
+    char lobuf[256], hibuf[256];
+    if (lol >= sizeof(lobuf) || hil >= sizeof(hibuf))
+      return reply_err(c, "ERR min or max is not a valid lex range");
+    if (!z)
+      return reply_array_empty(c);
+    memcpy(lobuf, lob, lol);
+    lobuf[lol] = '\0';
+    memcpy(hibuf, hib, hil);
+    hibuf[hil] = '\0';
+    int lone = strcmp(lobuf, "-") == 0;
+    int hione = strcmp(hibuf, "+") == 0;
+    char** out = NULL;
+    size_t* outlens = NULL;
+    size_t outn = 0, outcap = 0;
+    for (size_t i = 0; i < z->len; i++) {
+      if (!lone) {
+        int cmp =
+            ar_lex_cmp(z->arr[i].member, z->arr[i].mlen, lobuf, strlen(lobuf));
+        if (cmp < 0 || (cmp == 0 && loex))
+          continue;
+      }
+      if (!hione) {
+        int cmp =
+            ar_lex_cmp(z->arr[i].member, z->arr[i].mlen, hibuf, strlen(hibuf));
+        if (cmp > 0 || (cmp == 0 && hiex))
+          continue;
+      }
+      if (outn == outcap) {
+        size_t ncap = outcap ? outcap * 2 : 16;
+        char** no = (char**)realloc(out, ncap * sizeof(char*));
+        size_t* nl = (size_t*)realloc(outlens, ncap * sizeof(size_t));
+        if (!no || !nl)
+          break;
+        out = no;
+        outlens = nl;
+        outcap = ncap;
+      }
+      out[outn] = (char*)z->arr[i].member;
+      outlens[outn] = z->arr[i].mlen;
+      outn++;
+    }
+    /* the other way round */
+    char hdr[32];
+    int hn = snprintf(hdr, sizeof(hdr), "*%zu\r\n", outn);
+    int rc = 0;
+    if (hn < 0 || wbuf_append(c, hdr, (size_t)hn) < 0) {
+      rc = -1;
+    } else {
+      for (size_t i = outn; i > 0; --i) {
+        size_t idx = i - 1;
+        if (reply_bulk(c, out[idx], outlens[idx]) < 0) {
+          rc = -1;
+          break;
+        }
+      }
+    }
+    free(out);
+    free(outlens);
+    core->ops++;
+    return rc;
+  }
   if (cmd_eq(cmd, clen, "zrangebylex") || cmd_eq(cmd, clen, "zremrangebyscore") ||
-      cmd_eq(cmd, clen, "zrangestore")) {
+      cmd_eq(cmd, clen, "zremrangebyrank") || cmd_eq(cmd, clen, "zrangestore")) {
     int islex = cmd_eq(cmd, clen, "zrangebylex");
     int isrm = cmd_eq(cmd, clen, "zremrangebyscore");
+    int isrmrank = cmd_eq(cmd, clen, "zremrangebyrank");
     if (islex) {
       /* ZRANGEBYLEX key min max */
       if (argc != 4)
@@ -3820,8 +3961,6 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
       if (wt)
         return reply_err(
             c, "WRONGTYPE Operation against a key holding the wrong kind of value");
-      if (!z)
-        return reply_array_empty(c);
       /* redis 8 returns the members in lex order regardless of the score */
       int loex = 0, hiex = 0;
       const char* lob = argv[2].p;
@@ -3829,18 +3968,47 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
       const char* hib = argv[3].p;
       size_t hil = argv[3].len;
       char lobuf[256], hibuf[256];
-      if (lol && lob[0] == '(') {
-        loex = 1;
+      /* the bounds are checked before the brackets are taken off */
+      {
+        const char* bounds[2];
+        size_t blens[2];
+        bounds[0] = lob;
+        blens[0] = lol;
+        bounds[1] = hib;
+        blens[1] = hil;
+        for (int bi = 0; bi < 2; ++bi) {
+          const char* bp = bounds[bi];
+          size_t bl = blens[bi];
+          if (bl == 0)
+            return reply_err(c, "ERR min or max not valid string range item");
+          /* the open ends: "-" for the min, "+" for the max */
+          if (bl == 1 && ((bi == 0 && bp[0] == '-') || (bi == 1 && bp[0] == '+')))
+            continue;
+          /* the rest has to be in brackets, like redis wants it */
+          if (bp[0] != '(' && bp[0] != '[')
+            return reply_err(c, "ERR min or max not valid string range item");
+          bp++;
+          bl--;
+          if (bl == 0)
+            return reply_err(c, "ERR min or max not valid string range item");
+        }
+      }
+      if (lol && (lob[0] == '(' || lob[0] == '[')) {
+        if (lob[0] == '(')
+          loex = 1;
         lob++;
         lol--;
       }
-      if (hil && hib[0] == '(') {
-        hiex = 1;
+      if (hil && (hib[0] == '(' || hib[0] == '[')) {
+        if (hib[0] == '(')
+          hiex = 1;
         hib++;
         hil--;
       }
       if (lol >= sizeof(lobuf) || hil >= sizeof(hibuf))
         return reply_err(c, "ERR min or max is not a valid lex range");
+      if (!z)
+        return reply_array_empty(c);
       memcpy(lobuf, lob, lol);
       lobuf[lol] = '\0';
       memcpy(hibuf, hib, hil);
@@ -3942,6 +4110,45 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
       repl_propagate(core, argv, argc);
       return reply_int(c, (int64_t)removed);
     }
+    if (isrmrank) {
+      /* ZREMRANGEBYRANK key start stop */
+      if (argc != 4)
+        return reply_err(
+            c, "ERR wrong number of arguments for 'zremrangebyrank' command");
+      int wt = 0;
+      ArZSet* z = ar_zset_get(core, argv[1].p, argv[1].len, &wt);
+      if (wt)
+        return reply_err(
+            c, "WRONGTYPE Operation against a key holding the wrong kind of value");
+      int64_t start = 0, stop = 0;
+      if (!parse_i64(argv[2].p, argv[2].len, &start) ||
+          !parse_i64(argv[3].p, argv[3].len, &stop))
+        return reply_err(c, "ERR value is not an integer or out of range");
+      if (!z)
+        return reply_int(c, 0);
+      int64_t n = (int64_t)z->len;
+      if (start < 0)
+        start += n;
+      if (stop < 0)
+        stop += n;
+      if (start < 0)
+        start = 0;
+      if (stop >= n)
+        stop = n - 1;
+      if (start > stop || start >= n)
+        return reply_int(c, 0);
+      size_t removed = (size_t)(stop - start + 1);
+      size_t w = 0;
+      for (size_t i = 0; i < z->len; i++) {
+        if (i >= (size_t)start && i <= (size_t)stop)
+          continue;
+        z->arr[w++] = z->arr[i];
+      }
+      z->len -= removed;
+      core->ops++;
+      repl_propagate(core, argv, argc);
+      return reply_int(c, (int64_t)removed);
+    }
     /* ZRANGESTORE destination source min max */
     if (argc != 5)
       return reply_err(
@@ -3955,7 +4162,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
     int loex = 0, hiex = 0;
     if (!parse_score_bound(argv[3].p, argv[3].len, &lo, &loex) ||
         !parse_score_bound(argv[4].p, argv[4].len, &hi, &hiex))
-      return reply_err(c, "ERR min or max is not a float");
+      return reply_err(c, "ERR value is not an integer or out of range");
     const char* members[64];
     size_t mlens[64];
     double scores[64];
@@ -4023,8 +4230,12 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   if (cmd_eq(cmd, clen, "sort")) {
     /* SORT key — the list's elements in order: numbers first (numeric
      * order), then the rest (lexicographic), like redis. */
-    if (argc != 2)
-      return reply_err(c, "ERR wrong number of arguments for 'sort' command");
+    if (argc != 2) {
+      if (argc < 2)
+        return reply_err(c, "ERR wrong number of arguments for 'sort' command");
+      /* the BY / GET / LIMIT options are not supported yet */
+      return reply_err(c, "ERR syntax error");
+    }
     int wt = 0;
     ArList* l = ar_list_get(core, argv[1].p, argv[1].len, &wt);
     if (wt)
@@ -4343,9 +4554,11 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
     return reply_int(c, n);
   }
   if (cmd_eq(cmd, clen, "copy")) {
-    /* COPY source destination — only strings for now. */
-    if (argc != 3)
+    /* COPY source destination [REPLACE] — only strings for now. */
+    if (argc != 3 && argc != 4)
       return reply_err(c, "ERR wrong number of arguments for 'copy' command");
+    if (argc == 4 && !cmd_eq(argv[3].p, argv[3].len, "replace"))
+      return reply_err(c, "ERR syntax error");
     const char* v = NULL;
     size_t vl = 0;
     int gr = get_ptr(core, argv[1].p, argv[1].len, &v, &vl);
@@ -5112,6 +5325,43 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
       return reply_err(c, "WRONGTYPE Operation against a key holding the wrong kind of value");
     return reply_int(c, n);
   }
+  if (cmd_eq(cmd, clen, "sintercard")) {
+    /* SINTERCARD numkeys key [key ...] [LIMIT limit] — how many members
+     * the sets have in common. */
+    if (argc < 3)
+      return reply_err(c, "ERR wrong number of arguments for 'sintercard' command");
+    char nbuf[32];
+    if (argv[1].len == 0 || argv[1].len >= sizeof(nbuf))
+      return reply_err(c, "ERR numkeys should be greater than 0");
+    memcpy(nbuf, argv[1].p, argv[1].len);
+    nbuf[argv[1].len] = '\0';
+    char* end = NULL;
+    long long numkeys = strtoll(nbuf, &end, 10);
+    if (!end || *end != '\0' || numkeys <= 0)
+      return reply_err(c, "ERR numkeys should be greater than 0");
+    if (numkeys > argc - 2)
+      return reply_err(c, "ERR Number of keys can't be greater than number of args");
+    Arg sub[65];
+    sub[0] = argv[0];
+    for (int i = 0; i < numkeys; ++i)
+      sub[i + 1] = argv[i + 2];
+    char** out = NULL;
+    size_t* outlens = NULL;
+    int nout = 0;
+    int rc = set_op_collect(core, "sinter", sub, (int)numkeys + 1, &out, &outlens,
+                            &nout);
+    if (rc == -1)
+      return reply_err(
+          c, "WRONGTYPE Operation against a key holding the wrong kind of value");
+    if (rc == -2)
+      return reply_err(c, "ERR out of memory");
+    for (int i = 0; i < nout; ++i)
+      free(out[i]);
+    free(out);
+    free(outlens);
+    core->ops++;
+    return reply_int(c, nout);
+  }
   if (cmd_eq(cmd, clen, "sinter") || cmd_eq(cmd, clen, "sunion") ||
       cmd_eq(cmd, clen, "sdiff")) {
     const char* op = cmd_eq(cmd, clen, "sinter")   ? "sinter"
@@ -5130,13 +5380,15 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
                "ERR wrong number of arguments for '%sstore' command", op);
       return reply_err(c, msg);
     }
-    /* the destination is the first key, the sources follow */
-    Arg sub[64];
-    int nsub = argc - 1;
-    if (nsub > 64)
-      nsub = 64;
+    /* the destination is the first key, the sources follow; the helper
+     * expects the command name in front of the keys */
+    Arg sub[65];
+    int nsub = argc - 2;
+    if (nsub > 63)
+      nsub = 63;
+    sub[0] = argv[0];
     for (int i = 0; i < nsub; ++i)
-      sub[i] = argv[i + 1];
+      sub[i + 1] = argv[i + 2];
     char** out = NULL;
     size_t* outlens = NULL;
     int nout = 0;
@@ -5162,6 +5414,38 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
     free(out);
     free(outlens);
     return reply_int(c, nout);
+  }
+  if (cmd_eq(cmd, clen, "smismember")) {
+    /* SMISMEMBER key member [member ...] — 1 for every member that is in
+     * the set, 0 for the ones that are not. */
+    if (argc < 3)
+      return reply_err(c, "ERR wrong number of arguments for 'smismember' command");
+    int wt = 0;
+    char hdr[32];
+    int hn = snprintf(hdr, sizeof(hdr), "*%d\r\n", argc - 2);
+    int rc = 0;
+    if (hn < 0 || wbuf_append(c, hdr, (size_t)hn) < 0) {
+      rc = -1;
+    } else {
+      for (int i = 2; i < argc; ++i) {
+        int in = 0;
+        int got = ar_set_sismember(core, argv[1].p, argv[1].len, argv[i].p,
+                                   argv[i].len, &wt);
+        in = got;
+        if (wt || got < 0) {
+          rc = reply_err(
+              c,
+              "WRONGTYPE Operation against a key holding the wrong kind of value");
+          break;
+        }
+        if (reply_int(c, in) < 0) {
+          rc = -1;
+          break;
+        }
+      }
+    }
+    core->ops++;
+    return rc;
   }
   if (cmd_eq(cmd, clen, "smembers")) {
     if (argc != 2)

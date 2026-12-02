@@ -16,6 +16,7 @@
 (export store-random-key
         store-copy
         store-set-inter-store
+        store-set-op-store
         store-zscan
         store-zremrangebyscore
         store-set-diff
@@ -1533,6 +1534,20 @@
         (set! ms (cdr ms)))))
     (length out)))
 
+
+; SINTERSTORE / SUNIONSTORE / SDIFFSTORE destination key...: the result of
+; the set operation into a new set. Returns the number of members stored.
+(define (store-set-op-store db dest keys mode)
+  (let ((members (if (string=? mode "diff")
+                     (store-set-diff db keys)
+                     (store-set-binary db keys mode))))
+    (store-del! db (list dest))
+    (let ((ms members))
+      (while (lambda () (pair? ms)) (lambda ()
+        (store-sadd! db dest (list (car ms)))
+        (set! ms (cdr ms)))))
+    (length members)))
+
 ; ZSCAN key cursor: the cursor and the member/score pairs, flat like redis
 ; ([member, score, member, score, ...]).
 (define (store-zscan db key)
@@ -1769,12 +1784,23 @@
         (while (lambda () (pair? xs)) (lambda ()
           (set! members (cons (car (car xs)) members))
           (set! xs (cdr xs))))
+        ; the bounds may carry a bracket: "(" is exclusive, "[" is inclusive
         (let ((lo (if (string=? min "-") "" min))
               (hi (if (string=? max "+") "" max))
               (lo-open (and (> (string-length min) 0) (= (string-ref min 0) 40)))
               (hi-open (and (> (string-length max) 0) (= (string-ref max 0) 40)))
+              (lo-bracket (and (> (string-length min) 0) (= (string-ref min 0) 91)))
+              (hi-bracket (and (> (string-length max) 0) (= (string-ref max 0) 91)))
               (lo-none (string=? min "-"))
               (hi-none (string=? max "+"))
+              (lo (if (and (> (string-length lo) 0)
+                           (= (string-ref lo 0) 91))
+                     (substring lo 1 (string-length lo))
+                     lo))
+              (hi (if (and (> (string-length hi) 0)
+                           (= (string-ref hi 0) 91))
+                     (substring hi 1 (string-length hi))
+                     hi))
               (out (list))
               (ms (sort members)))
           (while (lambda () (pair? ms)) (lambda ()

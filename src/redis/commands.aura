@@ -287,6 +287,18 @@
   (let ((n (string->number s)))
     (and (number? n) (>= n 0))))
 
+
+; redis checks the lex range items: "-" for the min, "+" for the max, and
+; the rest in brackets.
+(define (valid-lex-bound? s open-end?)
+  (let ((n (string-length s)))
+    (if (= n 0)
+      #f
+      (if (and (= n 1) (if open-end? (string=? s "-") (string=? s "+")))
+        #t
+        (let ((c (string-ref s 0)))
+          (and (or (string=? c "(") (string=? c "[")) (> n 1)))))))
+
 (define (cmd-dispatch args)
   (if (or (not (pair? args)) (= (length args) 0))
     (resp-encode-error "ERR empty command")
@@ -561,6 +573,7 @@
                  (if (and (> (string-length flag) 0)
                           (not (or (string=? flag "NX") (string=? flag "XX")
                                    (string=? flag "GT") (string=? flag "LT"))))
+                   ; redis names the option it does not know
                    (resp-encode-error
                      (string-append "ERR Unsupported option " (arg-at args 3)))
                    (if (= (string-length flag) 0)
@@ -569,8 +582,6 @@
                        (store-expire-cond! *redis-db* (arg-at args 1) sec
                                            (lambda (f) (string=? f flag)))))))))))
 
-        ; LPUSH / RPUSH take one or more values (Redis pushes them all, in
-        ; order) and reply with the list length after the pushes.
         ((cmd-eq? cmd "LPUSH")
          (if (< nargs 3)
            (resp-encode-error "ERR wrong number of arguments for 'lpush' command")
@@ -702,6 +713,27 @@
            (resp-encode-error "ERR wrong number of arguments for 'hdel' command")
            (resp-encode-int (store-hash-del! *redis-db* (arg-at args 1) (args-from args 2)))))
 
+        ((cmd-eq? cmd "HEXISTS")
+         (if (< nargs 3)
+           (resp-encode-error "ERR wrong number of arguments for 'hexists' command")
+           (if (wrong-type? *redis-db* (arg-at args 1) "hash")
+             (resp-encode-error "WRONGTYPE Operation against a key holding the wrong kind of value")
+             (resp-encode-int
+               (if (store-hash-get *redis-db* (arg-at args 1) (arg-at args 2)) 1 0)))))
+
+        ((cmd-eq? cmd "HMGET")
+         (if (< nargs 3)
+           (resp-encode-error "ERR wrong number of arguments for 'hmget' command")
+           (if (wrong-type? *redis-db* (arg-at args 1) "hash")
+             (resp-encode-error "WRONGTYPE Operation against a key holding the wrong kind of value")
+             (let ((items (list))
+                   (fs (args-from args 2)))
+               (while (lambda () (pair? fs)) (lambda ()
+                 (let ((v (store-hash-get *redis-db* (arg-at args 1) (car fs))))
+                   (set! items (cons (if v (list "bulk" v) (list "null")) items)))
+                 (set! fs (cdr fs))))
+               (resp-encode-array (reverse items))))))
+
         ((cmd-eq? cmd "HGETALL")
          (if (< nargs 2)
            (resp-encode-error "ERR wrong number of arguments for 'hgetall' command")
@@ -713,7 +745,6 @@
                  (set! pairs (cdr pairs))))
              (resp-encode-array (reverse items)))))
 
-        ; ---------- commands the Aura-native engine still needs ----------
         ((cmd-eq? cmd "SETNX")
          (if (< nargs 3)
            (resp-encode-error "ERR wrong number of arguments for 'setnx' command")
@@ -978,15 +1009,26 @@
            (resp-encode-error "ERR wrong number of arguments for 'scard' command")
            (resp-encode-int (store-scard *redis-db* (arg-at args 1)))))
 
+        ((cmd-eq? cmd "SMISMEMBER")
+         (if (< nargs 3)
+           (resp-encode-error "ERR wrong number of arguments for 'smismember' command")
+           (if (wrong-type? *redis-db* (arg-at args 1) "set")
+             (resp-encode-error "WRONGTYPE Operation against a key holding the wrong kind of value")
+             (let ((items (list))
+                   (ms (args-from args 2)))
+               (while (lambda () (pair? ms)) (lambda ()
+                 (set! items (cons (list "int" (if (store-sismember *redis-db* (arg-at args 1) (car ms)) 1 0)) items))
+                 (set! ms (cdr ms))))
+               (resp-encode-array (reverse items))))))
+
         ((cmd-eq? cmd "SMEMBERS")
          (if (< nargs 2)
            (resp-encode-error "ERR wrong number of arguments for 'smembers' command")
            (let ((ms (store-smembers *redis-db* (arg-at args 1)))
                  (items (list)))
-             (while (lambda () (pair? ms))
-               (lambda ()
-                 (set! items (cons (list "bulk" (car ms)) items))
-                 (set! ms (cdr ms))))
+             (while (lambda () (pair? ms)) (lambda ()
+               (set! items (cons (list "bulk" (car ms)) items))
+               (set! ms (cdr ms))))
              (resp-encode-array (reverse items)))))
 
         ((cmd-eq? cmd "SPOP")
@@ -1070,12 +1112,11 @@
                  (if (= (string-length (arg-at args 3)) 0)
                    ; an empty value changes nothing, like redis
                    (resp-encode-int 0)
-                 (let ((r (store-setrange! *redis-db* (arg-at args 1) off (arg-at args 3))))
-                   (if (< r 0)
-                     (resp-encode-error "WRONGTYPE Operation against a key holding the wrong kind of value")
-                     (resp-encode-int r)))))))))
+                   (let ((r (store-setrange! *redis-db* (arg-at args 1) off (arg-at args 3))))
+                     (if (< r 0)
+                       (resp-encode-error "WRONGTYPE Operation against a key holding the wrong kind of value")
+                       (resp-encode-int r)))))))))
 
-        ; SUBSTR is the deprecated spelling of GETRANGE
         ((cmd-eq? cmd "SUBSTR")
          (if (< nargs 4)
            (resp-encode-error "ERR wrong number of arguments for 'substr' command")
@@ -1160,30 +1201,43 @@
          (if (< nargs 3)
            (resp-encode-error "ERR wrong number of arguments for 'lpos' command")
            (let ((rank 1)
+                 (ranked #f)
                  (count 0)
+                 (counted #f)
                  (maxlen 0)
+                 (bad #f)
                  (i 3))
              (while (lambda () (< i nargs)) (lambda ()
                (let ((opt (ascii-upcase (arg-at args i))))
                  (if (string=? opt "RANK")
-                     (begin (set! rank (string->number (arg-at args (+ i 1)))) (set! i (+ i 2)))
+                     (begin
+                       (set! rank (string->number (arg-at args (+ i 1))))
+                       (set! ranked #t)
+                       (set! i (+ i 2)))
                      (if (string=? opt "COUNT")
-                         (begin (set! count (string->number (arg-at args (+ i 1)))) (set! i (+ i 2)))
+                         (begin
+                           (set! count (string->number (arg-at args (+ i 1))))
+                           (set! counted #t)
+                           (set! i (+ i 2)))
                          (if (string=? opt "MAXLEN")
                              (begin (set! maxlen (string->number (arg-at args (+ i 1)))) (set! i (+ i 2)))
-                             (set! i (+ i 1))))))))
-             (let ((ps (store-list-pos *redis-db* (arg-at args 1) (arg-at args 2) rank count maxlen)))
-               (if (not (pair? ps))
-                 ; no match: redis answers nil
-                 *RESP-NULL*
-                 (if (= count 0)
-                   (resp-encode (list "int" (car ps)))
-                   (let ((items (list))
-                         (xs ps))
-                     (while (lambda () (pair? xs)) (lambda ()
-                       (set! items (cons (list "bulk" (number->string (car xs))) items))
-                       (set! xs (cdr xs))))
-                     (resp-encode-array (reverse items)))))))))
+                             (begin (set! bad #t) (set! i (+ i 1)))))))))
+             (if bad
+               ; redis refuses an option it does not know
+               (resp-encode-error "ERR syntax error")
+               (let ((ps (store-list-pos *redis-db* (arg-at args 1) (arg-at args 2) rank count maxlen)))
+                 (if (not (pair? ps))
+                   ; no match: redis answers nil
+                   *RESP-NULL*
+                   (if (not counted)
+                     ; without COUNT redis answers with the index
+                     (resp-encode (list "int" (car ps)))
+                     (let ((items (list))
+                           (xs ps))
+                       (while (lambda () (pair? xs)) (lambda ()
+                         (set! items (cons (list "bulk" (number->string (car xs))) items))
+                         (set! xs (cdr xs))))
+                       (resp-encode-array (reverse items))))))))))
 
         ((cmd-eq? cmd "LMOVE")
          (if (< nargs 5)
@@ -1411,6 +1465,18 @@
            (resp-encode-int
              (store-set-inter-store *redis-db* (arg-at args 1) (args-from args 2)))))
 
+        ((cmd-eq? cmd "SUNIONSTORE")
+         (if (< nargs 3)
+           (resp-encode-error "ERR wrong number of arguments for 'sunionstore' command")
+           (resp-encode-int
+             (store-set-op-store *redis-db* (arg-at args 1) (args-from args 2) "union"))))
+
+        ((cmd-eq? cmd "SDIFFSTORE")
+         (if (< nargs 3)
+           (resp-encode-error "ERR wrong number of arguments for 'sdiffstore' command")
+           (resp-encode-int
+             (store-set-op-store *redis-db* (arg-at args 1) (args-from args 2) "diff"))))
+
         ((cmd-eq? cmd "ZSCAN")
          (if (< nargs 3)
            (resp-encode-error "ERR wrong number of arguments for 'zscan' command")
@@ -1435,7 +1501,31 @@
         ((cmd-eq? cmd "COPY")
          (if (< nargs 3)
            (resp-encode-error "ERR wrong number of arguments for 'copy' command")
-           (resp-encode-int (store-copy *redis-db* (arg-at args 1) (arg-at args 2)))))
+           (if (> nargs 4)
+             (resp-encode-error "ERR wrong number of arguments for 'copy' command")
+             (if (and (= nargs 4)
+                      (not (string=? (ascii-upcase (arg-at args 3)) "REPLACE")))
+               ; redis refuses an option it does not know
+               (resp-encode-error "ERR syntax error")
+               (resp-encode-int
+                 (store-copy *redis-db* (arg-at args 1) (arg-at args 2)))))))
+
+        ((cmd-eq? cmd "ZREVRANGEBYLEX")
+         (if (< nargs 4)
+           (resp-encode-error "ERR wrong number of arguments for 'zrevrangebylex' command")
+           (if (not (and (valid-lex-bound? (arg-at args 2) #f)
+                         (valid-lex-bound? (arg-at args 3) #t)))
+             ; redis checks the bounds: "+" for the max, "-" for the min
+             ; and the rest in brackets
+             (resp-encode-error "ERR min or max not valid string range item")
+             (let ((ms (store-zrangebylex *redis-db* (arg-at args 1)
+                                         (arg-at args 3) (arg-at args 2)))
+                   (items (list)))
+               ; the other way round
+               (while (lambda () (pair? ms)) (lambda ()
+                 (set! items (cons (list "bulk" (car ms)) items))
+                 (set! ms (cdr ms))))
+               (resp-encode-array (reverse items))))))
 
         ((cmd-eq? cmd "ZREMRANGEBYSCORE")
          (if (< nargs 4)
@@ -1505,6 +1595,19 @@
                  (set! ms (cdr ms))))
                (resp-encode-array (reverse items))))))
 
+        ((cmd-eq? cmd "SINTERCARD")
+         (if (< nargs 3)
+           (resp-encode-error "ERR wrong number of arguments for 'sintercard' command")
+           (let ((numkeys (string->number (arg-at args 1))))
+             (if (or (not numkeys) (<= numkeys 0))
+               (resp-encode-error "ERR numkeys should be greater than 0")
+               (if (> numkeys (- nargs 2))
+                 (resp-encode-error "ERR Number of keys can't be greater than number of args")
+                 (if (any-wrong-type? *redis-db* (args-from args 2) "set")
+                   (resp-encode-error "WRONGTYPE Operation against a key holding the wrong kind of value")
+                   (resp-encode-int
+                     (length (store-set-binary *redis-db* (args-from args 2) "inter")))))))))
+
         ((cmd-eq? cmd "SUNION")
          (if (< nargs 2)
            (resp-encode-error "ERR wrong number of arguments for 'sunion' command")
@@ -1523,13 +1626,10 @@
            (let ((lo (parse-score-bound (arg-at args 3)))
                  (hi (parse-score-bound (arg-at args 4))))
              (if (or (not lo) (not hi))
-               (resp-encode-error "ERR min or max is not a float")
+               (resp-encode-error "ERR value is not an integer or out of range")
                (resp-encode-int
                  (store-zrangestore *redis-db* (arg-at args 1) (arg-at args 2) lo hi))))))
 
-
-        ; XACK: the engine has no consumer groups, so nothing is ever
-        ; acknowledged — redis answers 0 for a group it does not know.
         ((cmd-eq? cmd "XACK")
          (if (< nargs 4)
            (resp-encode-error "ERR wrong number of arguments for 'xack' command")
@@ -1549,30 +1649,34 @@
         ((cmd-eq? cmd "ZRANGEBYLEX")
          (if (< nargs 4)
            (resp-encode-error "ERR wrong number of arguments for 'zrangebylex' command")
-           (let ((ms (store-zrangebylex *redis-db* (arg-at args 1)
-                                       (arg-at args 2) (arg-at args 3)))
-                 (items (list)))
-             (while (lambda () (pair? ms)) (lambda ()
-               (set! items (cons (list "bulk" (car ms)) items))
-               (set! ms (cdr ms))))
-             (resp-encode-array (reverse items)))))
+           (if (not (and (valid-lex-bound? (arg-at args 2) #t)
+                         (valid-lex-bound? (arg-at args 3) #f)))
+             ; redis checks the bounds: "-" for the min, "+" for the max
+             ; and the rest in brackets
+             (resp-encode-error "ERR min or max not valid string range item")
+             (let ((ms (store-zrangebylex *redis-db* (arg-at args 1)
+                                         (arg-at args 2) (arg-at args 3)))
+                   (items (list)))
+               (while (lambda () (pair? ms)) (lambda ()
+                 (set! items (cons (list "bulk" (car ms)) items))
+                 (set! ms (cdr ms))))
+               (resp-encode-array (reverse items))))))
 
-        ; SORT key: numbers first (in numeric order), then the rest in
-        ; lexicographic order — the rule redis uses without BY / GET.
         ((cmd-eq? cmd "SORT")
          (if (< nargs 2)
            (resp-encode-error "ERR wrong number of arguments for 'sort' command")
-           (let ((ms (store-sort *redis-db* (arg-at args 1))))
-             (if (not ms)
-               (resp-encode-error "ERR One or more scores can't be converted into double")
-               (let ((items (list)))
-                 (while (lambda () (pair? ms)) (lambda ()
-                   (set! items (cons (list "bulk" (car ms)) items))
-                   (set! ms (cdr ms))))
-                 (resp-encode-array (reverse items)))))))
+           (if (> nargs 2)
+             ; the BY / GET / LIMIT options are not supported yet
+             (resp-encode-error "ERR syntax error")
+             (let ((ms (store-sort *redis-db* (arg-at args 1))))
+               (if (not ms)
+                 (resp-encode-error "ERR One or more scores can't be converted into double")
+                 (let ((items (list)))
+                   (while (lambda () (pair? ms)) (lambda ()
+                     (set! items (cons (list "bulk" (car ms)) items))
+                     (set! ms (cdr ms))))
+                   (resp-encode-array (reverse items))))))))
 
-
-        ; SELECT n switches the keyspace to database n.
         ((cmd-eq? cmd "SELECT")
          (if (< nargs 2)
            (resp-encode-error "ERR wrong number of arguments for 'select' command")

@@ -14,12 +14,18 @@ Usage: python3 tests/test_command_fuzz.py [--rounds 400] [--seed 1]
 from __future__ import annotations
 
 import argparse
+import os
 import random
 import socket
 import sys
 
-AURA_PORTS = (7800, 7799)
-REDIS_PORT = 7900
+NATIVE_PORT = int(os.environ.get("AURA_REDIS_NATIVE_PORT", "7800"))
+AURA_PORT = int(os.environ.get("AURA_REDIS_AURA_PORT", "7799"))
+AURA_PORTS = (NATIVE_PORT, AURA_PORT)
+REDIS_PORT = int(os.environ.get("AURA_REDIS_REDIS_PORT", "7900"))
+
+# The pure-Aura engine does not implement these yet; the native plane does.
+AURA_GAPS = {"ZREMRANGEBYRANK"}
 
 # (command, [argument generators])
 #   "k"      a key
@@ -142,6 +148,62 @@ COMMANDS = [
     ("SORT", ["k"]),
     ("GET", ["k2"]),
     ("SET", ["k2", "s"]),
+    ("HMGET", ["k", "field", "g"]),
+    ("HEXISTS", ["k", "field"]),
+    ("HSTRLEN", ["k", "field"]),
+    ("HSETNX", ["k", "field", "s"]),
+    ("HINCRBYFLOAT", ["k", "field", "f"]),
+    ("SMISMEMBER", ["k", "member"]),
+    ("SINTERSTORE", ["k2", "k"]),
+    ("SUNIONSTORE", ["k2", "k"]),
+    ("SDIFFSTORE", ["k2", "k"]),
+    ("SINTERCARD", ["k", "k2"]),
+    ("ZRANGEBYLEX", ["k", "-", "+"]),
+    ("ZREVRANGEBYLEX", ["k", "+", "-"]),
+    ("ZRANGESTORE", ["k2", "k", "0", "-1"]),
+    ("ZREMRANGEBYSCORE", ["k", "neg", "n"]),
+    ("ZREMRANGEBYRANK", ["k", "0", "n"]),
+    ("EXPIRETIME", ["k"]),
+    ("PEXPIRETIME", ["k"]),
+    ("COPY", ["k", "k2", "REPLACE"]),
+    ("LPOS", ["k", "list", "RANK", "n"]),
+    ("LPOS", ["k", "list", "COUNT", "n"]),
+    ("LINSERT", ["k", "AFTER", "list", "list"]),
+    ("LSET", ["k", "n", "list"]),
+    ("LTRIM", ["k", "0", "-1"]),
+    ("LMOVE", ["k", "k2", "LEFT", "RIGHT"]),
+    ("RPOPLPUSH", ["k", "k2"]),
+    ("SORT", ["k", "LIMIT", "0", "n"]),
+    ("SORT", ["k", "BY", "nope"]),
+    ("GETRANGE", ["k", "0", "-1"]),
+    ("SUBSTR", ["k", "0", "-1"]),
+    ("INCRBYFLOAT", ["k", "f"]),
+    ("MSETNX", ["k", "s", "k2", "s"]),
+    ("SETNX", ["k", "s"]),
+    ("RENAMENX", ["k", "k2"]),
+    ("TYPE", ["k2"]),
+    ("TTL", ["k2"]),
+    ("PTTL", ["k2"]),
+    ("KEYS", ["fz:*"]),
+    ("SCAN", ["0", "MATCH", "fz:*"]),
+    ("SCAN", ["0", "COUNT", "n"]),
+    ("HSCAN", ["k", "0", "MATCH", "f*"]),
+    ("SSCAN", ["k", "0", "COUNT", "n"]),
+    ("ZSCAN", ["k", "0"]),
+    ("XACK", ["k", "grp", "1-1"]),
+    ("XTRIM", ["k", "MAXLEN", "n"]),
+    ("XDEL", ["k", "1-1"]),
+    ("XLEN", ["k"]),
+    ("XRANGE", ["k", "-", "+", "COUNT", "n"]),
+    ("SETEX", ["k", "n", "s"]),
+    ("PSETEX", ["k", "n", "s"]),
+    ("GETEX", ["k", "EX", "n"]),
+    ("GETEX", ["k", "PERSIST"]),
+    ("DEL", ["k", "k2", "nokey3"]),
+    ("EXPIRE", ["k", "n", "NX"]),
+    ("EXPIRE", ["k", "n", "XX"]),
+    ("EXPIRE", ["k", "n", "GT"]),
+    ("EXPIRE", ["k", "n", "LT"]),
 ]
 
 
@@ -247,13 +309,15 @@ def main() -> int:
             replies[port] = call(port, *call_args)
         ref = normalize(replies[ports[-1]], cmd)
         for port in ports[:-1]:
+            if port == AURA_PORT and cmd in AURA_GAPS:
+                continue  # a known gap of the pure-Aura engine
             if normalize(replies[port], cmd) != ref:
                 diffs += 1
                 print(f"DIFF {call_args} on port {port}")
                 print(f"     got : {normalize(replies[port], cmd)!r}")
                 print(f"     want: {ref!r}")
                 break
-        if diffs > 12:
+        if diffs > 60:
             print("too many differences, stopping")
             break
     print(f"{args.rounds} commands, {diffs} differences")
