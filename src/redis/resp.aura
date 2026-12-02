@@ -31,6 +31,7 @@
         resp-find-crlf
         resp-parse-int-at
         resp-try-parse
+        resp-try-parse-request
         resp-unwrap-bulk
         resp-cmd-args)
 
@@ -42,6 +43,8 @@
 (define *RESP-NULL* "$-1\r\n")
 (define *RESP-ZERO* ":0\r\n")
 (define *RESP-ONE* ":1\r\n")
+; Redis refuses an unterminated inline request longer than 64 KiB.
+(define *INLINE-MAX* 65536)
 
 (define (resp-crlf) "\r\n")
 
@@ -111,21 +114,195 @@
 
 ; Try parse one RESP value at index `i`.
 ; Returns #f if incomplete, else (list next-index value)
-(define (resp-try-parse buf i)
+; The byte a \ escape stands for. Redis maps the usual control escapes.
+(define (inline-escape-char ch)
+  (cond
+    ((= ch 110) 10)   ; \n
+    ((= ch 114) 13)   ; \r
+    ((= ch 116) 9)    ; \t
+    ((= ch 98) 8)     ; \b
+    ((= ch 97) 7)     ; \a
+    (else ch)))
+
+; --- request parsing ------------------------------------------------------
+; A request is either a RESP multibulk ("*2\r\n$3\r\nGET\r\n$3\r\nkey\r\n")
+; or an inline command ("PING\r\n"). Redis treats every line that does not
+; start with '*' as an inline command, and every element of a multibulk as a
+; bulk string. A request that breaks the grammar is a protocol error: the
+; server answers with the error and closes the connection.
+;
+; Parse results:
+;   (list "array" items)      a command and its arguments
+;   (list "proto-error" msg)  a protocol error — reply with it, then close
+;
+; Redis prints CR and LF as a space in "expected '$', got 'X'" so the error
+; cannot break the reply line.
+(define (resp-print-byte b)
+  (if (or (= b 10) (= b 13))
+    " "
+    (list->string (list b))))
+
+(define (resp-proto-msg msg) (list "proto-error" msg))
+
+(define (resp-proto-bad-dollar b)
+  (resp-proto-msg
+    (string-append "ERR Protocol error: expected '$', got '" (resp-print-byte b) "'")))
+
+; Try parse one REQUEST at index `i`.
+; Returns #f if incomplete, else (list next-index value)
+(define (resp-try-parse-request buf i)
   (let ((n (string-length buf)))
     (if (>= i n)
       #f
       (let ((t (string-ref buf i)))
         (cond
-          ((or (= t 43) (= t 45) (= t 58))
-           (resp-parse-line buf i n t))
-          ((= t 36)
-           (resp-parse-bulk buf i n))
           ((= t 42)
-           (resp-parse-array buf i n))
+           (resp-parse-request-array buf i n))
+          ((= t 10)              ; a blank line draws no reply
+           (list (+ i 1) (list "array" (list))))
           (else
-           (list (+ i 1) (list "error" "ERR protocol"))))))))
+           ; inline command: "PING\r\n" — Redis accepts these
+           (resp-parse-inline buf i n)))))))
 
+; Parse an inline command: "PING\r\n", "SET key value\r\n".
+; Redis accepts these (the telnet-style protocol) and redis-benchmark opens
+; every run with an inline PING, so rejecting them kills the whole run.
+; Words are split on spaces; "..." and '...' quote a word; \ escapes the next
+; byte. Returns (list next-index (list "array" (list (list "bulk" w) ...))),
+; or #f when the line is not complete yet.
+(define (resp-parse-inline buf i n)
+  (let ((end -1)
+        (j i))
+    (while (lambda () (and (< j n) (< end 0)))
+      (lambda ()
+        (if (= (string-ref buf j) 10)
+          (set! end j)
+          (set! j (+ j 1)))))
+    (if (< end 0)
+      ; no terminator yet: wait for more, unless the request is already too big
+      (if (> (- n i) *INLINE-MAX*)
+        (list n (resp-proto-msg "ERR Protocol error: too big inline request"))
+        #f)
+      (let ((line-end end)
+            (words (list))
+            (cur (list))
+            (quoted #f)
+            (quote-ch 0)
+            (esc #f)
+            (k i))
+        (if (and (> line-end i) (= (string-ref buf (- line-end 1)) 13))
+          (set! line-end (- line-end 1)))
+        (while (lambda () (< k line-end))
+          (lambda ()
+            (let ((ch (string-ref buf k)))
+              (cond
+                ((and esc) (set! cur (cons (inline-escape-char ch) cur)) (set! esc #f))
+                ((and quoted (= ch 92)) (set! esc #t))
+                ((and quoted (= ch quote-ch)) (set! quoted #f))
+                ((and quoted) (set! cur (cons ch cur)))
+                ((or (= ch 34) (= ch 39)) (set! quoted #t) (set! quote-ch ch))
+                ((= ch 32)
+                 (if (pair? cur)
+                   (set! words (cons (list->string (reverse cur)) words)))
+                 (set! cur (list)))
+                (else (set! cur (cons ch cur)))))
+            (set! k (+ k 1))))
+        (if (or esc quoted)
+          (list (+ end 1) (resp-proto-msg "ERR Protocol error: unbalanced quotes in request"))
+          (if (pair? cur)
+            (set! words (cons (list->string (reverse cur)) words)))
+          (let ((items (list))
+                (ws (reverse words)))
+            (while (lambda () (pair? ws))
+              (lambda ()
+                (set! items (cons (list "bulk" (car ws)) items))
+                (set! ws (cdr ws))))
+            (list (+ end 1) (list "array" (reverse items)))))))))
+; A bulk string. Redis does not check that the two bytes after the data are a
+; CRLF — it skips len+2 bytes whatever they are — so a truncated bulk shifts
+; the stream exactly the way Redis shifts it.
+(define (resp-parse-bulk buf i n)
+  (let ((cr (resp-find-crlf buf (+ i 1))))
+    (if (< cr 0)
+      #f
+      (let ((len (string->number (substring buf (+ i 1) cr))))
+        (cond
+          ((not (number? len))
+           (list (+ cr 2) (resp-proto-msg "ERR Protocol error: invalid bulk length")))
+          ((< len -1)
+           (list (+ cr 2) (resp-proto-msg "ERR Protocol error: invalid bulk length")))
+          ((= len -1)
+           (list (+ cr 2) (list "null")))
+          (else
+           (let ((data-start (+ cr 2))
+                 (need (+ cr 2 len 2)))
+             (if (> need n)
+               #f
+               (list need
+                     (list "bulk"
+                           (substring buf data-start (+ data-start len))))))))))))
+
+; A multibulk element must be a bulk string. Redis rejects anything else
+; with "expected '$', got 'X'" and closes the connection.
+(define (resp-parse-element buf i n)
+  (if (>= i n)
+    #f
+    (let ((t (string-ref buf i)))
+      (if (= t 36)
+        (let ((r (resp-parse-bulk buf i n)))
+          (if r
+            (let ((v (car (cdr r))))
+              (if (string=? (car v) "null")
+                ; a null bulk is a valid value but not a command argument
+                (list (car r) (resp-proto-msg "ERR Protocol error: invalid bulk length"))
+                r))
+            #f))
+        (list (+ i 1) (resp-proto-bad-dollar t))))))
+
+(define (resp-parse-request-array buf i n)
+  (let ((cr (resp-find-crlf buf (+ i 1))))
+    (if (< cr 0)
+      #f
+      (let ((alen (string->number (substring buf (+ i 1) cr))))
+        (cond
+          ((not (number? alen))
+           (list (+ cr 2) (resp-proto-msg "ERR Protocol error: invalid multibulk length")))
+          ((< alen -1)
+           (list (+ cr 2) (resp-proto-msg "ERR Protocol error: invalid multibulk length")))
+          ((= alen -1)
+           ; a null multibulk reads as an empty command: no reply
+           (list (+ cr 2) (list "array" (list))))
+          (else
+           (let ((pos (+ cr 2))
+                 (items (list))
+                 (k 0)
+                 (err #f)
+                 (inc #f))
+             (while (lambda () (and (not err) (not inc) (< k alen)))
+               (lambda ()
+                 (let ((r (resp-parse-element buf pos n)))
+                   (if r
+                     (let ((v (car (cdr r))))
+                       (if (string=? (car v) "proto-error")
+                         (set! err v)
+                         (begin
+                           (set! pos (car r))
+                           ; cons + reverse (not append) — O(n) not O(n²)
+                           (set! items (cons v items))
+                           (set! k (+ k 1)))))
+                     (set! inc #t))))))
+             (if err
+               (list pos err)
+               (if inc
+                 #f
+                 (list pos (list "array" (reverse items)))))))))))
+
+; --- value parsing (replies) ----------------------------------------------
+; A reply is a RESP value: a simple string, an error, an integer, a bulk
+; string, a null bulk or an array of values. This is the counterpart of the
+; request parser above: the server reads requests, a client reads replies.
+
+; Parse a "+..." / "-..." / ":..." line.
 (define (resp-parse-line buf i n t)
   (let ((cr (resp-find-crlf buf (+ i 1))))
     (if (< cr 0)
@@ -141,50 +318,56 @@
                (list next (list "int" num))
                (list next (list "error" "ERR int"))))))))))
 
-(define (resp-parse-bulk buf i n)
-  (let ((cr (resp-find-crlf buf (+ i 1))))
-    (if (< cr 0)
+; Try parse one RESP VALUE at index `i`.
+; Returns #f if incomplete, else (list next-index value)
+(define (resp-try-parse buf i)
+  (let ((n (string-length buf)))
+    (if (>= i n)
       #f
-      (let ((len (string->number (substring buf (+ i 1) cr))))
-        (if (not (number? len))
-          (list (+ cr 2) (list "error" "ERR bulk len"))
-          (if (< len 0)
-            (list (+ cr 2) (list "null"))
-            (let ((data-start (+ cr 2))
-                  (need (+ cr 2 len 2)))
-              (if (> need n)
-                #f
-                (list need
-                      (list "bulk"
-                            (substring buf data-start (+ data-start len))))))))))))
+      (let ((t (string-ref buf i)))
+        (cond
+          ((or (= t 43) (= t 45) (= t 58))
+           (resp-parse-line buf i n t))
+          ((= t 36)
+           (resp-parse-bulk buf i n))
+          ((= t 42)
+           (resp-parse-array buf i n))
+          (else
+           (list (+ i 1) (resp-proto-msg "ERR Protocol error: unexpected byte"))))))))
 
+; A RESP array of values. The elements may be any type.
 (define (resp-parse-array buf i n)
   (let ((cr (resp-find-crlf buf (+ i 1))))
     (if (< cr 0)
       #f
       (let ((alen (string->number (substring buf (+ i 1) cr))))
         (if (not (number? alen))
-          (list (+ cr 2) (list "error" "ERR array len"))
-          (if (< alen 0)
-            (list (+ cr 2) (list "null"))
+          (list (+ cr 2) (resp-proto-msg "ERR Protocol error: invalid multibulk length"))
+          (if (< alen -1)
+            (list (+ cr 2) (resp-proto-msg "ERR Protocol error: invalid multibulk length"))
             (let ((pos (+ cr 2))
                   (items (list))
                   (k 0)
-                  (ok #t)
-                  (fail #f))
-              (while (lambda () (and ok (< k alen)))
+                  (err #f)
+                  (inc #f))
+              (while (lambda () (and (not err) (not inc) (< k alen)))
                 (lambda ()
                   (let ((r (resp-try-parse buf pos)))
-                    (if (not r)
-                      (begin (set! ok #f) (set! fail #t))
-                      (begin
-                        (set! pos (car r))
-                        ; cons + reverse (not append) — O(n) not O(n²)
-                        (set! items (cons (car (cdr r)) items))
-                        (set! k (+ k 1)))))))
-              (if fail
-                #f
-                (list pos (list "array" (reverse items)))))))))))
+                    (if r
+                      (let ((v (car (cdr r))))
+                        (if (string=? (car v) "proto-error")
+                          (set! err v)
+                          (begin
+                            (set! pos (car r))
+                            ; cons + reverse (not append) — O(n) not O(n²)
+                            (set! items (cons v items))
+                            (set! k (+ k 1)))))
+                      (set! inc #t))))))
+              (if err
+                (list pos err)
+                (if inc
+                  #f
+                  (list pos (list "array" (reverse items)))))))))))
 
 ; Unwrap bulk/simple/int to a string (for command args)
 (define (resp-unwrap-bulk v)

@@ -641,8 +641,9 @@ static int parse_bulk(const char* buf, size_t len, size_t pos, Arg* out,
     return 0;
   out->p = buf + i;
   out->len = (size_t)n;
-  if (buf[i + (size_t)n] != '\r' || buf[i + (size_t)n + 1] != '\n')
-    return -1;
+  /* Redis does not check that the two bytes after the data are a CRLF — it
+   * skips len+2 bytes whatever they are — so a truncated bulk shifts the
+   * stream exactly the way Redis shifts it. */
   *next = i + (size_t)n + 2;
   return (int)(*next - pos);
 }
@@ -785,6 +786,25 @@ static int parse_inline(ArConn* c, const char* buf, size_t len, size_t pos,
 
 /* Try parse one command array; fills argv[0..argc). Returns consumed bytes,
  * 0 incomplete, -1 error, -2 unbalanced quotes. */
+/* Request-parser error codes. Redis answers each one with a specific
+ * message, so the codes have to survive up to the reply site. */
+#define AR_PARSE_ERR            -1
+#define AR_PARSE_ERR_UNBALANCED -2
+#define AR_PARSE_ERR_BIG        -3
+#define AR_PARSE_ERR_MBULK_LEN  -4
+#define AR_PARSE_ERR_BULK_LEN   -5
+#define AR_PARSE_ERR_BAD_DOLLAR -6
+
+/* Redis prints CR and LF as a space in "expected '$', got 'X'" so the error
+ * cannot break the reply line. */
+static void parse_print_byte(char* out, size_t cap, unsigned char b) {
+  if (b == '\r' || b == '\n') {
+    snprintf(out, cap, " ");
+    return;
+  }
+  snprintf(out, cap, "%c", (char)b);
+}
+
 static int parse_command(ArConn* c, const char* buf, size_t len, size_t pos,
                          Arg* argv, int* argc_out, int* is_inline) {
   if (pos >= len)
@@ -796,7 +816,14 @@ static int parse_command(ArConn* c, const char* buf, size_t len, size_t pos,
   size_t i = pos + 1;
   long n = 0;
   int digits = 0;
+  int neg = 0;
+  if (i < len && buf[i] == '-') {
+    neg = 1;
+    i++;
+  }
   while (i < len && buf[i] >= '0' && buf[i] <= '9') {
+    if (digits > 9)
+      return AR_PARSE_ERR_MBULK_LEN;
     n = n * 10 + (buf[i] - '0');
     i++;
     digits++;
@@ -804,30 +831,46 @@ static int parse_command(ArConn* c, const char* buf, size_t len, size_t pos,
   if (!digits) {
     if (i >= len)
       return 0;
-    return -1;
+    return AR_PARSE_ERR_MBULK_LEN;
   }
   if (i >= len)
     return 0;
   if (buf[i] != '\r')
-    return -1;
+    return AR_PARSE_ERR_MBULK_LEN;
   if (i + 1 >= len)
     return 0;
   if (buf[i + 1] != '\n')
-    return -1;
+    return AR_PARSE_ERR_MBULK_LEN;
   i += 2;
-  if (n < 0 || n > AR_MAX_ARGV)
-    return -1;
+  if (neg && n > 1)
+    return AR_PARSE_ERR_MBULK_LEN; /* *-2 and below: invalid count */
+  if (n > AR_MAX_ARGV)
+    return AR_PARSE_ERR_MBULK_LEN;
+  if (neg) {
+    /* A null multibulk (*-1) reads as an empty command: no reply. */
+    *argc_out = 0;
+    return (int)(i - pos);
+  }
   int argc = (int)n;
   for (int a = 0; a < argc; ++a) {
+    if (i >= len)
+      return 0;
+    if (buf[i] != '$') {
+      /* Redis names the offending byte. */
+      char b[8];
+      parse_print_byte(b, sizeof(b), (unsigned char)buf[i]);
+      snprintf(c->perr, sizeof(c->perr), "%s", b);
+      return AR_PARSE_ERR_BAD_DOLLAR;
+    }
     size_t next = 0;
     int r = parse_bulk(buf, len, i, &argv[a], &next);
     if (r == 0)
       return 0;
     if (r < 0)
-      return -1;
+      return AR_PARSE_ERR_BULK_LEN;
     /* Command arrays must be bulk strings, not null bulks ($-1). */
     if (argv[a].p == NULL)
-      return -1;
+      return AR_PARSE_ERR_BULK_LEN;
     i = next;
   }
   *argc_out = argc;
@@ -4165,17 +4208,27 @@ static int process_reads(ArCore* core, ArConn* c) {
     if (consumed == 0)
       break;
     if (consumed < 0) {
-      if (consumed == -2)
+      if (consumed == AR_PARSE_ERR_UNBALANCED)
         reply_err(c, "ERR Protocol error: unbalanced quotes in request");
-      else if (consumed == -3)
+      else if (consumed == AR_PARSE_ERR_BIG)
         reply_err(c, "ERR Protocol error: too big inline request");
-      else
+      else if (consumed == AR_PARSE_ERR_MBULK_LEN)
+        reply_err(c, "ERR Protocol error: invalid multibulk length");
+      else if (consumed == AR_PARSE_ERR_BULK_LEN)
+        reply_err(c, "ERR Protocol error: invalid bulk length");
+      else if (consumed == AR_PARSE_ERR_BAD_DOLLAR) {
+        char msg[96];
+        snprintf(msg, sizeof(msg),
+                 "ERR Protocol error: expected '$', got '%s'", c->perr);
+        reply_err(c, msg);
+      } else
         reply_err(c, "ERR Protocol error");
       c->should_close = 1;
       break;
     }
-    /* A blank inline line is ignored (Redis sends no reply). */
-    if (is_inline && argc == 0) {
+    /* An empty command (a blank inline line, or a *0 array) draws no reply
+     * in Redis — skip it instead of answering. */
+    if (argc == 0) {
       pos += (size_t)consumed;
       continue;
     }

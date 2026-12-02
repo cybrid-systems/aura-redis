@@ -24,24 +24,68 @@
 (check "null" (resp-encode-null) "$-1\r\n")
 
 (display "test_resp: parse\n")
-(define r1 (resp-try-parse "+PONG\r\n" 0))
-(check "parse simple next" (car r1) 7)
-(check "parse simple tag" (car (car (cdr r1))) "simple")
-(check "parse simple val" (car (cdr (car (cdr r1)))) "PONG")
+; A request is a multibulk ("*...") or an inline command; every other line is
+; an inline command too, the way Redis reads it. A reply is a RESP value.
 
-(define r2 (resp-try-parse "$3\r\nfoo\r\n" 0))
-(check "parse bulk" (car (cdr (car (cdr r2)))) "foo")
+(define r1 (resp-try-parse-request "PING\r\n" 0))
+(check "parse inline next" (car r1) 6)
+(check "parse inline tag" (car (car (cdr r1))) "array")
+(define r1args (resp-cmd-args (car (cdr r1))))
+(check "parse inline arg" (car r1args) "PING")
 
-(define r3 (resp-try-parse "$-1\r\n" 0))
-(check "parse null" (car (car (cdr r3))) "null")
-
-(define r4 (resp-try-parse "*2\r\n$4\r\nPING\r\n$4\r\nTEST\r\n" 0))
+(define r4 (resp-try-parse-request "*2\r\n$4\r\nPING\r\n$4\r\nTEST\r\n" 0))
 (define args (resp-cmd-args (car (cdr r4))))
 (check "cmd0" (car args) "PING")
 (check "cmd1" (car (cdr args)) "TEST")
 
 ; Incomplete
-(check "incomplete" (resp-try-parse "$3\r\nfo" 0) #f)
+(check "incomplete" (resp-try-parse-request "*2\r\n$4\r\nPING\r\n$4\r\nTE" 0) #f)
+
+; A protocol error: the server answers with the error and closes.
+; The bulk data "GET" is followed by "\n$", and Redis skips len+2 bytes
+; whatever they are, so the next element starts at the "3".
+(define e1 (resp-try-parse-request "*2\r\n$3\r\nGET\n$3\r\nfoo\r\n" 0))
+(check "proto tag" (car (car (cdr e1))) "proto-error")
+(check "proto msg" (car (cdr (car (cdr e1))))
+       "ERR Protocol error: expected '$', got '3'")
+
+(define e2 (resp-try-parse-request "*xx\r\n" 0))
+(check "proto multibulk len" (car (cdr (car (cdr e2))))
+       "ERR Protocol error: invalid multibulk length")
+
+(define e3 (resp-try-parse-request "*2\r\n$3\r\nGET\r\n$-1\r\n" 0))
+(check "proto bulk len" (car (cdr (car (cdr e3))))
+       "ERR Protocol error: invalid bulk length")
+
+(define e4 (resp-try-parse-request "PING \"abc\r\n" 0))
+(check "proto quotes" (car (cdr (car (cdr e4))))
+       "ERR Protocol error: unbalanced quotes in request")
+
+; A null multibulk reads as an empty command: no reply.
+(define r5 (resp-try-parse-request "*-1\r\n" 0))
+(check "null multibulk" (resp-cmd-args (car (cdr r5))) (list))
+
+; A blank line draws no reply.
+(define r6 (resp-try-parse-request "\r\n" 0))
+(check "blank line" (resp-cmd-args (car (cdr r6))) (list))
+
+; Reply values.
+(define v1 (resp-try-parse "+PONG\r\n" 0))
+(check "value simple next" (car v1) 7)
+(check "value simple tag" (car (car (cdr v1))) "simple")
+(check "value simple val" (car (cdr (car (cdr v1)))) "PONG")
+
+(define v2 (resp-try-parse "$3\r\nfoo\r\n" 0))
+(check "value bulk" (car (cdr (car (cdr v2)))) "foo")
+
+(define v3 (resp-try-parse "$-1\r\n" 0))
+(check "value null" (car (car (cdr v3))) "null")
+
+(define v4 (resp-try-parse ":42\r\n" 0))
+(check "value int" (car (cdr (car (cdr v4)))) 42)
+
+(define v5 (resp-try-parse "*2\r\n$1\r\na\r\n:2\r\n" 0))
+(check "value array" (length (car (cdr (car (cdr v5))))) 2)
 
 (display "test_resp: find-crlf\n")
 (check "crlf at 0" (resp-find-crlf "\r\n" 0) 0)

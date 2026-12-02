@@ -7,6 +7,13 @@
 ; Port comes from AURA_REDIS_PORT (Aura CLI treats bare args as program files).
 ; Set AURA_REDIS_SYNC=1 to force sequential accept→serve (no fiber:spawn).
 ;
+; Worker count: run this on the DEFAULT Aura worker count (the "Soft Ready"
+; profile uses one worker). The store is one shared hash mutated by every
+; client fiber, with no lock, so --worker-threads=N (>1) lets two worker
+; threads mutate it at once: the keyspace corrupts and the server stops
+; answering. The C data plane (src/redis/server_ffi.aura) has the same
+; shape — it is single-threaded by design and does not use Aura fibers.
+;
 ; Limitations (v0):
 ;   - tcp-listen binds 127.0.0.1 only (Aura std/socket)
 ;   - in-memory store is shared across clients (no mutex; fine for demo)
@@ -45,16 +52,27 @@
       (lambda ()
         (if (>= pos n)
           (set! done #t)
-          (let ((r (resp-try-parse buf pos)))
+          (let ((r (resp-try-parse-request buf pos)))
             (if (not r)
               (set! done #t)
               (let ((next (car r))
                     (val (car (cdr r))))
-                (let ((args (resp-cmd-args val)))
-                  (tcp-send sock (cmd-dispatch args))
-                  (set! pos next)
-                  (if (and (pair? args) (cmd-eq? (car args) "QUIT"))
-                    (begin (set! quit #t) (set! done #t))))))))))
+                (if (and (pair? val) (string=? (car val) "proto-error"))
+                  ; A protocol error: Redis answers with the error and closes
+                  ; the connection.
+                  (begin
+                    (tcp-send sock (resp-encode-error (car (cdr val))))
+                    (set! quit #t)
+                    (set! done #t))
+                  (let ((args (resp-cmd-args val)))
+                    ; An empty command (a blank line, or *0) draws no reply
+                    ; in Redis — skip it instead of answering.
+                    (if (pair? args)
+                      (begin
+                        (tcp-send sock (cmd-dispatch args))
+                        (if (cmd-eq? (car args) "QUIT")
+                          (begin (set! quit #t) (set! done #t)))))
+                    (set! pos next)))))))))
     (list (if (>= pos n) "" (substring buf pos n)) quit)))
 
 ; Wait for the next chunk from a client.

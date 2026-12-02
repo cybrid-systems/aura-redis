@@ -208,6 +208,8 @@ typedef struct ArConn {
   char* ibuf;
   size_t ibuf_len;
   size_t ibuf_cap;
+  /* The offending byte for a "expected '$', got 'X'" protocol error. */
+  char perr[8];
 } ArConn;
 
 struct ArCore {

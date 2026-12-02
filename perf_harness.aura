@@ -1,0 +1,64 @@
+; perf_harness.aura — exercises the pure-Aura engine's per-command path so
+; aura-perf can attribute the cost. A tool, not part of the product.
+;
+;   aura-perf diagnose -- aura perf_harness.aura
+;
+; It replays a pipelined buffer of SET/GET commands through the same
+; parse -> args -> dispatch path the server's process-buffer loop uses, so
+; the profile shows that path rather than the one-off module load.
+;
+; Run: AURA_SANDBOX=off AURA_PATH=.deps/aura/lib aura perf_harness.aura
+
+(require "src/redis/resp" all:)
+(require "src/redis/commands" all:)
+(require "src/redis/store" all:)
+
+(define CMDS 20000)
+(define ROUNDS 20)
+
+; A pipelined buffer of SET/GET commands, like a redis-benchmark burst.
+(define (build-buf n)
+  (let ((buf "")
+        (i 0))
+    (while (lambda () (< i n))
+      (lambda ()
+        (if (= 0 (modulo i 2))
+            (set! buf (string-append buf "*3\r\n$3\r\nSET\r\n$8\r\nbench:key\r\n$3\r\nval\r\n"))
+            (set! buf (string-append buf "*2\r\n$3\r\nGET\r\n$8\r\nbench:key\r\n")))
+        (set! i (+ i 1))))
+    buf))
+
+(define buf (build-buf CMDS))
+(display "buflen=")(display (string-length buf))(newline)
+
+; One pass over the buffer: parse -> args -> dispatch.
+(define (run-once b)
+  (let ((pos 0)
+        (n (string-length b))
+        (acc 0)
+        (cnt 0))
+    (while (lambda () (< pos n))
+      (lambda ()
+        (let ((r (resp-try-parse b pos)))
+          (if r
+            (let ((next (car r))
+                  (val (car (cdr r))))
+              (let ((args (resp-cmd-args val)))
+                (set! cnt (+ cnt 1))
+                (set! acc (+ acc (string-length (cmd-dispatch args)))))
+              (set! pos next))
+            (set! pos n)))))
+    (display "cmds=") (display cnt)
+    (display " reply-bytes=") (display acc)
+    (newline)
+    acc))
+
+(display "total=")
+(let ((r 0)
+      (total 0))
+  (while (lambda () (< r ROUNDS))
+    (lambda ()
+      (set! total (+ total (run-once buf)))
+      (set! r (+ r 1))))
+  (display total)
+  (newline))
