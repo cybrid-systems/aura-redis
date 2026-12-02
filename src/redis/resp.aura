@@ -13,6 +13,7 @@
 ; Complete → (list next-index wire-value)
 
 (export resp-crlf
+        *RESP-NULL-ARRAY*
         *RESP-OK*
         *RESP-PONG*
         *RESP-NULL*
@@ -36,6 +37,8 @@
 ; Constant wire replies — avoid string-append on hot path
 (define *RESP-OK* "+OK\r\n")
 (define *RESP-PONG* "+PONG\r\n")
+; A RESP2 null array (Redis uses it for XREAD with no entries).
+(define *RESP-NULL-ARRAY* "*-1\r\n")
 (define *RESP-NULL* "$-1\r\n")
 (define *RESP-ZERO* ":0\r\n")
 (define *RESP-ONE* ":1\r\n")

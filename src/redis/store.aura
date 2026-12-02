@@ -51,7 +51,17 @@
         store-sismember
         store-scard
         store-smembers
-        store-spop)
+        store-spop
+        store-stream-xadd
+        store-stream-xlen
+        store-stream-xrange
+        stream-parse-id
+        stream-format-id
+        store-setnx!
+        store-persist!
+        store-hash-len
+        store-hash-incr!
+        store-list-index)
 
 (define (store-new)
   (hash))
@@ -632,6 +642,134 @@
                 (hash-set! db key e)))
             popped))))))
 
+; ---------- STREAM (append-only log of id -> field/value entries) ----------
+; Entry "v" holds the entry list, each entry a list
+;   (id-ms id-seq ((field value) ...))
+; The list is kept in id order, so XREAD is a suffix walk.
+
+(define (store-ensure-stream! db key)
+  (let ((e (hash-ref db key #f)))
+    (cond
+      ((not e)
+       (let ((entry (hash)))
+         (hash-set! entry "t" "stream")
+         (hash-set! entry "v" (list))
+         (hash-set! entry "ex" 0)
+         (hash-set! db key entry)
+         entry))
+      ((string=? (hash-ref e "t" "") "stream") e)
+      (else #f))))
+
+; Parse "<ms>-<seq>" or "<ms>" (seq defaults to 0). Returns (list ok ms seq).
+(define (stream-parse-id s)
+  (let ((dash -1)
+        (i 0)
+        (n (string-length s)))
+    (while (lambda () (and (< i n) (< dash 0)))
+      (lambda ()
+        (if (= (string-ref s i) 45)
+          (set! dash i)
+          (set! i (+ i 1)))))
+    (if (< dash 0)
+      (let ((ms (string->number s)))
+        (if (number? ms) (list #t ms 0) (list #f 0 0)))
+      (let ((ms (string->number (substring s 0 dash)))
+            (sq (string->number (substring s (+ dash 1) n))))
+        (if (and (number? ms) (number? sq))
+          (list #t ms sq)
+          (list #f 0 0))))))
+
+; Format "<ms>-<seq>".
+(define (stream-format-id ms seq)
+  (string-append (number->string ms) "-" (number->string seq)))
+
+; XADD key <id> field value [field value ...] -> the new id.
+; The id is either "<ms>-<seq>" or "*" (server picks). Returns (list ok id).
+(define (store-stream-xadd db key id fields)
+  (let ((e (store-touch! db key)))
+    (if (and e (not (string=? (hash-ref e "t" "") "stream")))
+      (list #f "")
+      (let ((ent (store-ensure-stream! db key))
+            (entries (hash-ref ent "v" (list)))
+            (parsed (if (string=? id "*")
+                        (list #t 0 0)
+                        (stream-parse-id id)))
+            (ms 0)
+            (seq 0)
+            (id-too-small #f))
+        (if (not (car parsed))
+          (list #f "")
+          (begin
+            (if (string=? id "*")
+              (begin
+                ; the next id: current millisecond, sequence 0 unless the
+                ; last entry already used this millisecond
+                (let ((now (current-time-ms))
+                      (last (if (null? entries) #f (car (reverse entries)))))
+                  (if (and last (= (car last) now))
+                    (begin
+                      (set! ms now)
+                      (set! seq (+ (car (cdr last)) 1)))
+                    (begin
+                      (set! ms now)
+                      (set! seq 0)))))
+              (begin
+                (set! ms (car (cdr parsed)))
+                (set! seq (car (cdr (cdr parsed))))
+                ; an explicit id must be greater than the last one
+                (if (not (null? entries))
+                  (let ((last (car (reverse entries))))
+                    (if (or (< ms (car last))
+                            (and (= ms (car last)) (<= seq (car (cdr last)))))
+                      (set! id-too-small #t))))))
+            (if id-too-small
+              (list #f "id")
+              (begin
+            ; the entry's field list: fields is a flat (name value name value)
+            ; list; pair it up into (name value) entries
+            (let ((fs (list))
+                  (i 0))
+              (while (lambda () (< (+ i 1) (length fields)))
+                (lambda ()
+                  (set! fs (cons (list (list-ref fields i)
+                                  (list-ref fields (+ i 1))) fs))
+                  (set! i (+ i 2))))
+              (set! fs (reverse fs))
+              (hash-set! ent "v" (append entries (list (list ms seq fs))))
+              (hash-set! db key ent)
+              (list #t (stream-format-id ms seq)))))))))))
+
+(define (store-stream-xlen db key)
+  (let ((e (store-get db key)))
+    (if (or (not e) (not (string=? (hash-ref e "t" "") "stream")))
+      0
+      (length (hash-ref e "v" (list))))))
+
+; Entries with id > (from-ms, from-seq), as (id (field value ...)) pairs.
+(define (store-stream-xrange db key from-ms from-seq)
+  (let ((e (store-get db key)))
+    (if (or (not e) (not (string=? (hash-ref e "t" "") "stream")))
+      (list)
+      (let ((entries (hash-ref e "v" (list)))
+            (out (list)))
+        (while (lambda () (pair? entries))
+          (lambda ()
+            (let ((ent (car entries)))
+              (if (or (> (car ent) from-ms)
+                      (and (= (car ent) from-ms) (> (car (cdr ent)) from-seq)))
+                (let ((fs (car (cdr (cdr ent))))
+                      (flat (list))
+                      (i 0))
+                  (while (lambda () (< i (length fs)))
+                    (lambda ()
+                      ; flat is the field/value sequence: name value name value
+                      (set! flat (append flat (list (car (list-ref fs i))
+                                                  (car (cdr (list-ref fs i))))))
+                      (set! i (+ i 1))))
+                  (set! out (cons (list (stream-format-id (car ent) (car (cdr ent))) flat) out)))))
+            (set! entries (cdr entries))))
+        (reverse out)))))
+
 (define (store-ensure-set! db key)
   (let ((e (hash-ref db key #f)))
     (cond
@@ -739,3 +877,66 @@
                     (hash-set! e "v" (car r))
                     (hash-set! db key e)))
                 victim))))))))
+
+; ---------- commands the Aura-native engine still needs ----------
+
+; SETNX key value -> 1 when the key was created, 0 when it already existed.
+(define (store-setnx! db key val)
+  (let ((e (store-touch! db key)))
+    (if (and e (not (string=? (hash-ref e "t" "") "string")))
+      #f
+      (if e
+        0
+        (begin
+          (store-set-string! db key val 0)
+          1)))))
+
+; PERSIST key -> 1 when a TTL was removed, 0 when there was none.
+(define (store-persist! db key)
+  (let ((e (store-touch! db key)))
+    (if (not e)
+      0
+      (let ((ex (hash-ref e "ex" 0)))
+        (if (= ex 0)
+          0
+          (begin
+            (hash-set! e "ex" 0)
+            (hash-set! db key e)
+            1))))))
+
+; HLEN key -> number of fields.
+(define (store-hash-len db key)
+  (let ((e (store-get db key)))
+    (if (or (not e) (not (string=? (hash-ref e "t" "") "hash")))
+      0
+      (hash-length (hash-ref e "v" (hash))))))
+
+; HINCRBY key field delta -> the field's new value.
+(define (store-hash-incr! db key field delta)
+  (let ((e (store-touch! db key)))
+    (if (and e (not (string=? (hash-ref e "t" "") "hash")))
+      #f
+      (let ((ent (store-ensure-hash! db key))
+            (h (hash-ref ent "v" (hash)))
+            (cur (hash-ref h field "0"))
+            (n (string->number cur)))
+        (if (not (number? n))
+          #f
+          (let ((next (+ n delta)))
+            (hash-set! h field (number->string next))
+            (hash-set! ent "v" h)
+            (hash-set! db key ent)
+            next))))))
+
+; LINDEX key index -> the element, or #f when the index is out of range.
+(define (store-list-index db key index)
+  (let ((e (store-get db key)))
+    (if (or (not e) (not (string=? (hash-ref e "t" "") "list")))
+      #f
+      (let ((items (list-items e))
+            (n (length items))
+            (i index))
+        (if (< i 0) (set! i (+ n i)))
+        (if (or (< i 0) (>= i n))
+          #f
+          (car (list-ref items i)))))))

@@ -133,6 +133,28 @@
      "# Stats\r\n"
      "uptime_in_seconds:" (number->string uptime) "\r\n")))
 
+; The RESP value for one XREAD stream: [key, [entry, ...]], or () when the
+; stream has no entries after the requested id. Each entry is
+; [id, [field, value, ...]].
+(define (xread-stream-reply db st)
+  (let ((parsed (stream-parse-id (car (cdr st))))
+        (entries (list)))
+    (if (not (car parsed))
+      (set! parsed (list #t 0 0)))
+    (set! entries (store-stream-xrange db (car st) (car (cdr parsed)) (car (cdr (cdr parsed)))))
+    (if (not (pair? entries))
+      (list)
+      (let ((eitems (list))
+            (es entries))
+        (while (lambda () (pair? es))
+          (lambda ()
+            (let ((e (car es)))
+              (set! eitems (cons (list "array" (list (list "bulk" (car e))
+                                                        (list "array" (car (cdr e))))) eitems))
+              (set! es (cdr es)))))
+        (list "array" (list (list "bulk" (car st))
+                            (list "array" (reverse eitems))))))))
+
 (define (cmd-dispatch args)
   (if (or (not (pair? args)) (= (length args) 0))
     (resp-encode-error "ERR empty command")
@@ -160,7 +182,7 @@
 
         ((cmd-eq? cmd "ECHO")
          (if (< nargs 2)
-           (resp-encode-error "ERR wrong number of arguments for 'echo'")
+           (resp-encode-error "ERR wrong number of arguments for 'echo' command")
            (resp-encode-bulk (arg-at args 1))))
 
         ((cmd-eq? cmd "QUIT")
@@ -168,7 +190,7 @@
 
         ((cmd-eq? cmd "SET")
          (if (< nargs 3)
-           (resp-encode-error "ERR wrong number of arguments for 'set'")
+           (resp-encode-error "ERR wrong number of arguments for 'set' command")
            (let ((opts (parse-set-opts args)))
              (if (not opts)
                (resp-encode-error "ERR syntax error")
@@ -187,7 +209,7 @@
 
         ((cmd-eq? cmd "SETEX")
          (if (< nargs 4)
-           (resp-encode-error "ERR wrong number of arguments for 'setex'")
+           (resp-encode-error "ERR wrong number of arguments for 'setex' command")
            (let ((sec (string->number (arg-at args 2)))
                  (val (arg-at args 3))
                  (key (arg-at args 1)))
@@ -199,7 +221,7 @@
 
         ((cmd-eq? cmd "PSETEX")
          (if (< nargs 4)
-           (resp-encode-error "ERR wrong number of arguments for 'psetex'")
+           (resp-encode-error "ERR wrong number of arguments for 'psetex' command")
            (let ((ms (string->number (arg-at args 2)))
                  (val (arg-at args 3))
                  (key (arg-at args 1)))
@@ -211,7 +233,7 @@
 
         ((cmd-eq? cmd "GET")
          (if (< nargs 2)
-           (resp-encode-error "ERR wrong number of arguments for 'get'")
+           (resp-encode-error "ERR wrong number of arguments for 'get' command")
            (let ((e (store-get *redis-db* (arg-at args 1))))
              (if (not e)
                *RESP-NULL*
@@ -221,7 +243,7 @@
 
         ((cmd-eq? cmd "MGET")
          (if (< nargs 2)
-           (resp-encode-error "ERR wrong number of arguments for 'mget'")
+           (resp-encode-error "ERR wrong number of arguments for 'mget' command")
            (let ((ks (args-from args 1))
                  (items (list)))
              (while (lambda () (pair? ks))
@@ -235,7 +257,7 @@
 
         ((cmd-eq? cmd "MSET")
          (if (or (< nargs 3) (= (modulo (- nargs 1) 2) 1))
-           (resp-encode-error "ERR wrong number of arguments for 'mset'")
+           (resp-encode-error "ERR wrong number of arguments for 'mset' command")
            (let ((i 1)
                  (n nargs))
              (while (lambda () (< i n))
@@ -246,21 +268,21 @@
 
         ((cmd-eq? cmd "APPEND")
          (if (< nargs 3)
-           (resp-encode-error "ERR wrong number of arguments for 'append'")
+           (resp-encode-error "ERR wrong number of arguments for 'append' command")
            (let ((n (store-append! *redis-db* (arg-at args 1) (arg-at args 2))))
              (if (number? n) (resp-encode-int n)
                (resp-encode-error "WRONGTYPE Operation against a key holding the wrong kind of value")))))
 
         ((cmd-eq? cmd "STRLEN")
          (if (< nargs 2)
-           (resp-encode-error "ERR wrong number of arguments for 'strlen'")
+           (resp-encode-error "ERR wrong number of arguments for 'strlen' command")
            (let ((n (store-strlen *redis-db* (arg-at args 1))))
              (if (number? n) (resp-encode-int n)
                (resp-encode-error "WRONGTYPE Operation against a key holding the wrong kind of value")))))
 
         ((cmd-eq? cmd "GETSET")
          (if (< nargs 3)
-           (resp-encode-error "ERR wrong number of arguments for 'getset'")
+           (resp-encode-error "ERR wrong number of arguments for 'getset' command")
            (let ((r (store-getset! *redis-db* (arg-at args 1) (arg-at args 2))))
              (if (not (car r))
                (resp-encode-error "WRONGTYPE Operation against a key holding the wrong kind of value")
@@ -273,12 +295,12 @@
 
         ((cmd-eq? cmd "EXISTS")
          (if (< nargs 2)
-           (resp-encode-error "ERR wrong number of arguments for 'exists'")
+           (resp-encode-error "ERR wrong number of arguments for 'exists' command")
            (resp-encode-int (store-exists? *redis-db* (args-from args 1)))))
 
         ((cmd-eq? cmd "INCR")
          (if (< nargs 2)
-           (resp-encode-error "ERR wrong number of arguments for 'incr'")
+           (resp-encode-error "ERR wrong number of arguments for 'incr' command")
            (let ((n (store-incr! *redis-db* (arg-at args 1) 1)))
              (if (number? n)
                (resp-encode-int n)
@@ -286,7 +308,7 @@
 
         ((cmd-eq? cmd "DECR")
          (if (< nargs 2)
-           (resp-encode-error "ERR wrong number of arguments for 'decr'")
+           (resp-encode-error "ERR wrong number of arguments for 'decr' command")
            (let ((n (store-incr! *redis-db* (arg-at args 1) -1)))
              (if (number? n)
                (resp-encode-int n)
@@ -311,7 +333,7 @@
 
         ((cmd-eq? cmd "RENAME")
          (if (< nargs 3)
-           (resp-encode-error "ERR wrong number of arguments for 'rename'")
+           (resp-encode-error "ERR wrong number of arguments for 'rename' command")
            (let ((r (store-rename! *redis-db* (arg-at args 1) (arg-at args 2) #f)))
              (cond
                ((string=? r "missing")
@@ -320,7 +342,7 @@
 
         ((cmd-eq? cmd "RENAMENX")
          (if (< nargs 3)
-           (resp-encode-error "ERR wrong number of arguments for 'renamenx'")
+           (resp-encode-error "ERR wrong number of arguments for 'renamenx' command")
            (let ((r (store-rename! *redis-db* (arg-at args 1) (arg-at args 2) #t)))
              (cond
                ((string=? r "missing")
@@ -341,17 +363,17 @@
 
         ((cmd-eq? cmd "TYPE")
          (if (< nargs 2)
-           (resp-encode-error "ERR wrong number of arguments for 'type'")
+           (resp-encode-error "ERR wrong number of arguments for 'type' command")
            (resp-encode-simple (store-type *redis-db* (arg-at args 1)))))
 
         ((cmd-eq? cmd "TTL")
          (if (< nargs 2)
-           (resp-encode-error "ERR wrong number of arguments for 'ttl'")
+           (resp-encode-error "ERR wrong number of arguments for 'ttl' command")
            (resp-encode-int (store-ttl *redis-db* (arg-at args 1)))))
 
         ((cmd-eq? cmd "EXPIRE")
          (if (< nargs 3)
-           (resp-encode-error "ERR wrong number of arguments for 'expire'")
+           (resp-encode-error "ERR wrong number of arguments for 'expire' command")
            (let ((sec (string->number (arg-at args 2))))
              (if (not (number? sec))
                (resp-encode-error "ERR value is not an integer or out of range")
@@ -361,7 +383,7 @@
         ; order) and reply with the list length after the pushes.
         ((cmd-eq? cmd "LPUSH")
          (if (< nargs 3)
-           (resp-encode-error "ERR wrong number of arguments for 'lpush'")
+           (resp-encode-error "ERR wrong number of arguments for 'lpush' command")
            (let ((i 2)
                  (len 0)
                  (bad #f))
@@ -378,7 +400,7 @@
 
         ((cmd-eq? cmd "RPUSH")
          (if (< nargs 3)
-           (resp-encode-error "ERR wrong number of arguments for 'rpush'")
+           (resp-encode-error "ERR wrong number of arguments for 'rpush' command")
            (let ((i 2)
                  (len 0)
                  (bad #f))
@@ -395,22 +417,22 @@
 
         ((cmd-eq? cmd "LPOP")
          (if (< nargs 2)
-           (resp-encode-error "ERR wrong number of arguments for 'lpop'")
+           (resp-encode-error "ERR wrong number of arguments for 'lpop' command")
            (resp-encode (wire-bulk-or-null (store-list-pop! *redis-db* (arg-at args 1) #t)))))
 
         ((cmd-eq? cmd "RPOP")
          (if (< nargs 2)
-           (resp-encode-error "ERR wrong number of arguments for 'rpop'")
+           (resp-encode-error "ERR wrong number of arguments for 'rpop' command")
            (resp-encode (wire-bulk-or-null (store-list-pop! *redis-db* (arg-at args 1) #f)))))
 
         ((cmd-eq? cmd "LLEN")
          (if (< nargs 2)
-           (resp-encode-error "ERR wrong number of arguments for 'llen'")
+           (resp-encode-error "ERR wrong number of arguments for 'llen' command")
            (resp-encode-int (store-list-len *redis-db* (arg-at args 1)))))
 
         ((cmd-eq? cmd "LRANGE")
          (if (< nargs 4)
-           (resp-encode-error "ERR wrong number of arguments for 'lrange'")
+           (resp-encode-error "ERR wrong number of arguments for 'lrange' command")
            (let ((s (string->number (arg-at args 2)))
                  (p (string->number (arg-at args 3))))
              (if (or (not (number? s)) (not (number? p)))
@@ -426,9 +448,9 @@
         ; HSET takes one or more field/value pairs (Redis sets them all).
         ((cmd-eq? cmd "HSET")
          (if (< nargs 4)
-           (resp-encode-error "ERR wrong number of arguments for 'hset'")
+           (resp-encode-error "ERR wrong number of arguments for 'hset' command")
            (if (not (= 0 (modulo (- nargs 2) 2)))
-             (resp-encode-error "ERR wrong number of arguments for 'hset'")
+             (resp-encode-error "ERR wrong number of arguments for 'hset' command")
              (let ((i 2)
                    (n 0)
                    (bad #f))
@@ -445,17 +467,17 @@
 
         ((cmd-eq? cmd "HGET")
          (if (< nargs 3)
-           (resp-encode-error "ERR wrong number of arguments for 'hget'")
+           (resp-encode-error "ERR wrong number of arguments for 'hget' command")
            (resp-encode (wire-bulk-or-null (store-hash-get *redis-db* (arg-at args 1) (arg-at args 2))))))
 
         ((cmd-eq? cmd "HDEL")
          (if (< nargs 3)
-           (resp-encode-error "ERR wrong number of arguments for 'hdel'")
+           (resp-encode-error "ERR wrong number of arguments for 'hdel' command")
            (resp-encode-int (store-hash-del! *redis-db* (arg-at args 1) (args-from args 2)))))
 
         ((cmd-eq? cmd "HGETALL")
          (if (< nargs 2)
-           (resp-encode-error "ERR wrong number of arguments for 'hgetall'")
+           (resp-encode-error "ERR wrong number of arguments for 'hgetall' command")
            (let ((pairs (store-hash-getall *redis-db* (arg-at args 1)))
                  (items (list)))
              (while (lambda () (pair? pairs))
@@ -464,10 +486,70 @@
                  (set! pairs (cdr pairs))))
              (resp-encode-array (reverse items)))))
 
+        ; ---------- commands the Aura-native engine still needs ----------
+        ((cmd-eq? cmd "SETNX")
+         (if (< nargs 3)
+           (resp-encode-error "ERR wrong number of arguments for 'setnx' command")
+           (let ((r (store-setnx! *redis-db* (arg-at args 1) (arg-at args 2))))
+             (if (number? r)
+               (resp-encode-int r)
+               (resp-encode-error "WRONGTYPE Operation against a key holding the wrong kind of value")))))
+
+        ((cmd-eq? cmd "INCRBY")
+         (if (< nargs 3)
+           (resp-encode-error "ERR wrong number of arguments for 'incrby' command")
+           (let ((d (string->number (arg-at args 2))))
+             (if (not (number? d))
+               (resp-encode-error "ERR value is not an integer or out of range")
+               (let ((r (store-incr! *redis-db* (arg-at args 1) d)))
+                 (if (number? r)
+                   (resp-encode-int r)
+                   (resp-encode-error "ERR value is not an integer or out of range")))))))
+
+        ((cmd-eq? cmd "DECRBY")
+         (if (< nargs 3)
+           (resp-encode-error "ERR wrong number of arguments for 'decrby' command")
+           (let ((d (string->number (arg-at args 2))))
+             (if (not (number? d))
+               (resp-encode-error "ERR value is not an integer or out of range")
+               (let ((r (store-incr! *redis-db* (arg-at args 1) (- d))))
+                 (if (number? r)
+                   (resp-encode-int r)
+                   (resp-encode-error "ERR value is not an integer or out of range")))))))
+
+        ((cmd-eq? cmd "PERSIST")
+         (if (< nargs 2)
+           (resp-encode-error "ERR wrong number of arguments for 'persist' command")
+           (resp-encode-int (store-persist! *redis-db* (arg-at args 1)))))
+
+        ((cmd-eq? cmd "HLEN")
+         (if (< nargs 2)
+           (resp-encode-error "ERR wrong number of arguments for 'hlen' command")
+           (resp-encode-int (store-hash-len *redis-db* (arg-at args 1)))))
+
+        ((cmd-eq? cmd "HINCRBY")
+         (if (< nargs 4)
+           (resp-encode-error "ERR wrong number of arguments for 'hincrby' command")
+           (let ((d (string->number (arg-at args 3))))
+             (if (not (number? d))
+               (resp-encode-error "ERR value is not an integer or out of range")
+               (let ((r (store-hash-incr! *redis-db* (arg-at args 1) (arg-at args 2) d)))
+                 (if (number? r)
+                   (resp-encode-int r)
+                   (resp-encode-error "ERR value is not an integer or out of range")))))))
+
+        ((cmd-eq? cmd "LINDEX")
+         (if (< nargs 3)
+           (resp-encode-error "ERR wrong number of arguments for 'lindex' command")
+           (let ((i (string->number (arg-at args 2))))
+             (if (not (number? i))
+               (resp-encode-error "ERR value is not an integer or out of range")
+               (resp-encode (wire-bulk-or-null (store-list-index *redis-db* (arg-at args 1) i)))))))
+
         ; ---------- ZSET ----------
         ((cmd-eq? cmd "ZADD")
          (if (or (< nargs 4) (not (= 0 (modulo (- nargs 2) 2))))
-           (resp-encode-error "ERR wrong number of arguments for 'zadd'")
+           (resp-encode-error "ERR wrong number of arguments for 'zadd' command")
            (let ((pairs (list))
                  (i 2)
                  (bad #f))
@@ -486,7 +568,7 @@
 
         ((cmd-eq? cmd "ZSCORE")
          (if (< nargs 3)
-           (resp-encode-error "ERR wrong number of arguments for 'zscore'")
+           (resp-encode-error "ERR wrong number of arguments for 'zscore' command")
            (let ((sc (store-zscore *redis-db* (arg-at args 1) (arg-at args 2))))
              (resp-encode (if (number? sc)
                         (list "bulk" (number->string sc))
@@ -494,17 +576,17 @@
 
         ((cmd-eq? cmd "ZREM")
          (if (< nargs 3)
-           (resp-encode-error "ERR wrong number of arguments for 'zrem'")
+           (resp-encode-error "ERR wrong number of arguments for 'zrem' command")
            (resp-encode-int (store-zrem *redis-db* (arg-at args 1) (args-from args 2)))))
 
         ((cmd-eq? cmd "ZCARD")
          (if (< nargs 2)
-           (resp-encode-error "ERR wrong number of arguments for 'zcard'")
+           (resp-encode-error "ERR wrong number of arguments for 'zcard' command")
            (resp-encode-int (store-zcard *redis-db* (arg-at args 1)))))
 
         ((cmd-eq? cmd "ZRANGE")
          (if (< nargs 4)
-           (resp-encode-error "ERR wrong number of arguments for 'zrange'")
+           (resp-encode-error "ERR wrong number of arguments for 'zrange' command")
            (let ((s (string->number (arg-at args 2)))
                  (p (string->number (arg-at args 3))))
              (if (or (not (number? s)) (not (number? p)))
@@ -528,7 +610,7 @@
                  (set! count c))))
            (cond
              ((< nargs 2)
-              (resp-encode-error "ERR wrong number of arguments for 'zpopmin' command"))
+              (resp-encode-error "ERR wrong number of arguments for 'zpopmin' command command"))
              (bad
               (resp-encode-error "ERR value is out of range, must be positive"))
              (else
@@ -540,33 +622,134 @@
                     (set! pairs (cdr pairs))))
                 (resp-encode-array (reverse items)))))))
 
+        ; ---------- STREAM ----------
+        ; XADD key [NOMKSTREAM] <id> field value [field value ...]
+        ((cmd-eq? cmd "XADD")
+         (if (< nargs 5)
+           (resp-encode-error "ERR wrong number of arguments for 'xadd' command command")
+           (let ((i 2)
+                 (nomk #f)
+                 (id "")
+                 (fields (list)))
+             (while (lambda () (< i nargs))
+               (lambda ()
+                 (if (and (= i 2) (cmd-eq? (arg-at args i) "NOMKSTREAM"))
+                   (begin (set! nomk #t) (set! i (+ i 1)))
+                   (begin
+                     (if (string=? id "")
+                       (begin
+                         (set! id (arg-at args i))
+                         (set! i (+ i 1)))
+                       (begin
+                         (set! fields (cons (arg-at args i) fields))
+                         (set! i (+ i 1))))))))
+             (if (string=? id "")
+               (resp-encode-error "ERR wrong number of arguments for 'xadd' command command")
+               (if (not (= 0 (modulo (length fields) 2)))
+                 (resp-encode-error "ERR wrong number of arguments for 'xadd' command command")
+                 (let ((r (store-stream-xadd *redis-db* (arg-at args 1) id (reverse fields))))
+                   (cond
+                     ((car r)
+                      (resp-encode-bulk (car (cdr r))))
+                     ((string=? (car (cdr r)) "id")
+                      (resp-encode-error "ERR The ID specified in XADD is equal or smaller than the target stream top item"))
+                     (nomk
+                      *RESP-NULL*)
+                     (else
+                      (resp-encode-error "WRONGTYPE Operation against a key holding the wrong kind of value")))))))))
+
+        ((cmd-eq? cmd "XLEN")
+         (if (< nargs 2)
+           (resp-encode-error "ERR wrong number of arguments for 'xlen' command")
+           (resp-encode-int (store-stream-xlen *redis-db* (arg-at args 1)))))
+
+        ; XRANGE key start end [COUNT n]
+        ((cmd-eq? cmd "XRANGE")
+         (if (< nargs 4)
+           (resp-encode-error "ERR wrong number of arguments for 'xrange' command")
+           (let ((from (if (string=? (arg-at args 2) "-")
+                          (list #t 0 0)
+                          (stream-parse-id (arg-at args 2))))
+                 (to (if (string=? (arg-at args 3) "+")
+                        (list #t 99999999999999 99999999999999)
+                        (stream-parse-id (arg-at args 3)))))
+             (if (or (not (car from)) (not (car to)))
+               (resp-encode-error "ERR Invalid stream ID specified as stream command argument")
+               (let ((entries (store-stream-xrange *redis-db* (arg-at args 1) (car (cdr from)) (car (cdr (cdr from)))))
+                     (items (list)))
+                 (while (lambda () (pair? entries))
+                   (lambda ()
+                     (let ((e (car entries)))
+                       ; e is (id flat) where flat is name value name value.
+                       ; Each entry is [id, [field, value, ...]].
+                       (set! items (cons (list "array" (list (list "bulk" (car e))
+                                                        (list "array" (car (cdr e))))) items))
+                       (set! entries (cdr entries)))))
+                 (resp-encode-array (reverse items)))))))
+
+        ; XREAD [COUNT n] STREAMS key... id...
+        ; Replies one [key, [entries...]] element per stream that has
+        ; entries after the requested id.
+        ((cmd-eq? cmd "XREAD")
+         (let ((i 1)
+               (streams (list))
+               (bad #f))
+           (let ((found #f))
+             (while (lambda () (and (< i nargs) (not found)))
+               (lambda ()
+                 (if (cmd-eq? (arg-at args i) "STREAMS")
+                   (begin (set! found #t) (set! i (+ i 1)))
+                   (set! i (+ i 1)))))
+             (if (not found)
+               (set! bad #t)
+               (let ((ns (/ (- nargs i) 2))
+                     (j i))
+                 (while (lambda () (< j (+ i ns)))
+                   (lambda ()
+                     (set! streams (cons (list (arg-at args j) (arg-at args (+ j ns))) streams))
+                     (set! j (+ i 1))))
+                 (set! streams (reverse streams))))))
+           (if bad
+             (resp-encode-error "ERR syntax error")
+             (let ((items (list))
+                   (sts streams))
+               (while (lambda () (pair? sts))
+                 (lambda ()
+                   (let ((one (xread-stream-reply *redis-db* (car sts))))
+                     (if (pair? one)
+                       (set! items (cons one items)))
+                   (set! sts (cdr sts)))))
+               (if (null? items)
+                 *RESP-NULL-ARRAY*
+                 (resp-encode-array (reverse items))))))
+
         ; ---------- SET ----------
         ((cmd-eq? cmd "SADD")
          (if (< nargs 3)
-           (resp-encode-error "ERR wrong number of arguments for 'sadd'")
+           (resp-encode-error "ERR wrong number of arguments for 'sadd' command")
            (let ((n (store-sadd! *redis-db* (arg-at args 1) (args-from args 2))))
              (if (number? n) (resp-encode-int n)
                (resp-encode-error "WRONGTYPE Operation against a key holding the wrong kind of value")))))
 
         ((cmd-eq? cmd "SREM")
          (if (< nargs 3)
-           (resp-encode-error "ERR wrong number of arguments for 'srem'")
+           (resp-encode-error "ERR wrong number of arguments for 'srem' command")
            (resp-encode-int (store-srem *redis-db* (arg-at args 1) (args-from args 2)))))
 
         ((cmd-eq? cmd "SISMEMBER")
          (if (< nargs 3)
-           (resp-encode-error "ERR wrong number of arguments for 'sismember'")
+           (resp-encode-error "ERR wrong number of arguments for 'sismember' command")
            (let ((hit (store-sismember *redis-db* (arg-at args 1) (arg-at args 2))))
              (resp-encode-int (if hit 1 0)))))
 
         ((cmd-eq? cmd "SCARD")
          (if (< nargs 2)
-           (resp-encode-error "ERR wrong number of arguments for 'scard'")
+           (resp-encode-error "ERR wrong number of arguments for 'scard' command")
            (resp-encode-int (store-scard *redis-db* (arg-at args 1)))))
 
         ((cmd-eq? cmd "SMEMBERS")
          (if (< nargs 2)
-           (resp-encode-error "ERR wrong number of arguments for 'smembers'")
+           (resp-encode-error "ERR wrong number of arguments for 'smembers' command")
            (let ((ms (store-smembers *redis-db* (arg-at args 1)))
                  (items (list)))
              (while (lambda () (pair? ms))
@@ -577,11 +760,19 @@
 
         ((cmd-eq? cmd "SPOP")
          (if (< nargs 2)
-           (resp-encode-error "ERR wrong number of arguments for 'spop'")
+           (resp-encode-error "ERR wrong number of arguments for 'spop' command")
            (let ((m (if (= nargs 3)
                         (store-spop *redis-db* (arg-at args 1) (arg-at args 2))
                         (store-spop *redis-db* (arg-at args 1) #f))))
              (resp-encode (if m (list "bulk" m) (list "null"))))))
 
         (else
-         (resp-encode-error (string-append "ERR unknown command '" (car args) "'")))))))
+         ; Redis: ERR unknown command 'foo', with args beginning with: 'a' 'b'
+         (let ((msg (string-append "ERR unknown command '" (car args)
+                                 "', with args beginning with: "))
+               (rest (cdr args)))
+           (while (lambda () (pair? rest))
+             (lambda ()
+               (set! msg (string-append msg "'" (car rest) "' "))
+               (set! rest (cdr rest))))
+           (resp-encode-error msg)))))))

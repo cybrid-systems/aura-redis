@@ -586,6 +586,7 @@ static int cmd_is_write(const char* cmd, size_t clen) {
          cmd_eq(cmd, clen, "zpopmin") || cmd_eq(cmd, clen, "zpopmax") ||
          cmd_eq(cmd, clen, "sadd") || cmd_eq(cmd, clen, "srem") ||
          cmd_eq(cmd, clen, "spop") || cmd_eq(cmd, clen, "xadd") ||
+         cmd_eq(cmd, clen, "persist") ||
          cmd_eq(cmd, clen, "publish");
 }
 
@@ -1105,7 +1106,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   /* T2.12 — WATCH / UNWATCH (optimistic locking for MULTI/EXEC) */
   if (cmd_eq(cmd, clen, "watch")) {
     if (argc < 2)
-      return reply_err(c, "ERR wrong number of arguments for 'watch'");
+      return reply_err(c, "ERR wrong number of arguments for 'watch' command");
     if (c->in_multi)
       return reply_err(c, "ERR WATCH inside MULTI is not allowed");
     int watch_before = c->watch_n;
@@ -1138,7 +1139,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   }
   if (cmd_eq(cmd, clen, "unwatch")) {
     if (argc != 1)
-      return reply_err(c, "ERR wrong number of arguments for 'unwatch'");
+      return reply_err(c, "ERR wrong number of arguments for 'unwatch' command");
     watch_clear(core, c);
     return reply_ok(c);
   }
@@ -1146,7 +1147,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   /* P3.17a — MULTI/EXEC/DISCARD */
   if (cmd_eq(cmd, clen, "multi")) {
     if (argc != 1)
-      return reply_err(c, "ERR wrong number of arguments for 'multi'");
+      return reply_err(c, "ERR wrong number of arguments for 'multi' command");
     if (c->in_multi)
       return reply_err(c, "ERR MULTI calls can not be nested");
     c->in_multi = 1;
@@ -1155,7 +1156,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   }
   if (cmd_eq(cmd, clen, "discard")) {
     if (argc != 1)
-      return reply_err(c, "ERR wrong number of arguments for 'discard'");
+      return reply_err(c, "ERR wrong number of arguments for 'discard' command");
     if (!c->in_multi)
       return reply_err(c, "ERR DISCARD without MULTI");
     multi_clear(c);
@@ -1164,7 +1165,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   }
   if (cmd_eq(cmd, clen, "exec")) {
     if (argc != 1)
-      return reply_err(c, "ERR wrong number of arguments for 'exec'");
+      return reply_err(c, "ERR wrong number of arguments for 'exec' command");
     if (!c->in_multi)
       return reply_err(c, "ERR EXEC without MULTI");
     if (c->watch_dirty) {
@@ -1223,7 +1224,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   /* P2.14 — SYNC: mark feed + full sync (no +OK; stream SET commands). */
   if (cmd_eq(cmd, clen, "sync")) {
     if (argc != 1)
-      return reply_err(c, "ERR wrong number of arguments for 'sync'");
+      return reply_err(c, "ERR wrong number of arguments for 'sync' command");
     if (core->repl_readonly)
       return reply_err(c, "ERR SYNC against a replica");
     if (!c->is_replica) {
@@ -1246,7 +1247,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
       return reply_ok(c);
     }
     if (argc != 3)
-      return reply_err(c, "ERR wrong number of arguments for 'replicaof'");
+      return reply_err(c, "ERR wrong number of arguments for 'replicaof' command");
     char host[64];
     char portbuf[16];
     size_t hl = argv[1].len < sizeof(host) - 1 ? argv[1].len : sizeof(host) - 1;
@@ -1278,7 +1279,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
       pw = argv[2].p;
       pwlen = argv[2].len;
     } else {
-      return reply_err(c, "ERR wrong number of arguments for 'auth'");
+      return reply_err(c, "ERR wrong number of arguments for 'auth' command");
     }
     if (pass_eq(pw, pwlen, core->requirepass)) {
       c->authenticated = 1;
@@ -1320,7 +1321,12 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
       return reply_pong(c);
     if (argc == 2)
       return reply_bulk(c, argv[1].p, argv[1].len);
-    return reply_err(c, "ERR wrong number of arguments for 'ping'");
+    return reply_err(c, "ERR wrong number of arguments for 'ping' command");
+  }
+  if (cmd_eq(cmd, clen, "echo")) {
+    if (argc != 2)
+      return reply_err(c, "ERR wrong number of arguments for 'echo' command");
+    return reply_bulk(c, argv[1].p, argv[1].len);
   }
   if (cmd_eq(cmd, clen, "quit")) {
     reply_ok(c);
@@ -1331,7 +1337,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
     /* Alias of SIGTERM path: stop accept, drain, exit 0. Optional NOSAVE/SAVE ignored
      * (aura-rdb is explicit SAVE only; no auto-dump on shutdown). */
     if (argc > 2)
-      return reply_err(c, "ERR wrong number of arguments for 'shutdown'");
+      return reply_err(c, "ERR wrong number of arguments for 'shutdown' command");
     reply_ok(c);
     c->should_close = 1;
     core->quit = 1;
@@ -1341,14 +1347,14 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   /* P2.13 — SAVE / BGSAVE (aura-rdb snapshot) */
   if (cmd_eq(cmd, clen, "save")) {
     if (argc != 1)
-      return reply_err(c, "ERR wrong number of arguments for 'save'");
+      return reply_err(c, "ERR wrong number of arguments for 'save' command");
     if (!ar_rdb_save(core))
       return reply_err(c, "ERR save failed");
     return reply_ok(c);
   }
   if (cmd_eq(cmd, clen, "bgsave")) {
     if (argc != 1)
-      return reply_err(c, "ERR wrong number of arguments for 'bgsave'");
+      return reply_err(c, "ERR wrong number of arguments for 'bgsave' command");
     int rc = ar_rdb_bgsave(core);
     if (rc < 0)
       return reply_err(c, "ERR Background save already in progress");
@@ -1358,7 +1364,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   }
   if (cmd_eq(cmd, clen, "get")) {
     if (argc != 2)
-      return reply_err(c, "ERR wrong number of arguments for 'get'");
+      return reply_err(c, "ERR wrong number of arguments for 'get' command");
     const char* v = NULL;
     size_t vl = 0;
     int gr = get_ptr(core, argv[1].p, argv[1].len, &v, &vl);
@@ -1372,7 +1378,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   if (cmd_eq(cmd, clen, "set")) {
     /* SET key value [NX|XX] [EX|PX|EXAT|PXAT|KEEPTTL] — Redis cache subset (no GET) */
     if (argc < 3)
-      return reply_err(c, "ERR wrong number of arguments for 'set'");
+      return reply_err(c, "ERR wrong number of arguments for 'set' command");
     int nx = 0, xx = 0, keepttl = 0;
     int64_t ex_sec = -1; /* -1 = unset */
     int64_t px_ms = -1;
@@ -1500,7 +1506,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   if (cmd_eq(cmd, clen, "setnx")) {
     /* SETNX key value — integer 1/0 (alias of SET NX) */
     if (argc != 3)
-      return reply_err(c, "ERR wrong number of arguments for 'setnx'");
+      return reply_err(c, "ERR wrong number of arguments for 'setnx' command");
     if (ar_exists_bin(core, argv[1].p, argv[1].len))
       return reply_int(c, 0);
     core->ops++;
@@ -1513,7 +1519,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   if (cmd_eq(cmd, clen, "setex")) {
     /* SETEX key seconds value — Redis order; uses ar_set_bin_ex */
     if (argc != 4)
-      return reply_err(c, "ERR wrong number of arguments for 'setex'");
+      return reply_err(c, "ERR wrong number of arguments for 'setex' command");
     char nbuf[32];
     if (argv[2].len == 0 || argv[2].len >= sizeof(nbuf))
       return reply_err(c, "ERR invalid expire time in 'setex'");
@@ -1531,7 +1537,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   if (cmd_eq(cmd, clen, "psetex")) {
     /* PSETEX key milliseconds value — uses ar_set_bin_px */
     if (argc != 4)
-      return reply_err(c, "ERR wrong number of arguments for 'psetex'");
+      return reply_err(c, "ERR wrong number of arguments for 'psetex' command");
     char nbuf[32];
     if (argv[2].len == 0 || argv[2].len >= sizeof(nbuf))
       return reply_err(c, "ERR invalid expire time in 'psetex'");
@@ -1549,7 +1555,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   if (cmd_eq(cmd, clen, "getset")) {
     /* GETSET key value — old bulk/null then SET (clears TTL) */
     if (argc != 3)
-      return reply_err(c, "ERR wrong number of arguments for 'getset'");
+      return reply_err(c, "ERR wrong number of arguments for 'getset' command");
     const char* v = NULL;
     size_t vl = 0;
     int gr = get_ptr(core, argv[1].p, argv[1].len, &v, &vl);
@@ -1583,7 +1589,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   }
   if (cmd_eq(cmd, clen, "expire")) {
     if (argc != 3)
-      return reply_err(c, "ERR wrong number of arguments for 'expire'");
+      return reply_err(c, "ERR wrong number of arguments for 'expire' command");
     char nbuf[32];
     if (argv[2].len == 0 || argv[2].len >= sizeof(nbuf))
       return reply_err(c, "ERR value is not an integer or out of range");
@@ -1598,21 +1604,31 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   }
   if (cmd_eq(cmd, clen, "ttl")) {
     if (argc != 2)
-      return reply_err(c, "ERR wrong number of arguments for 'ttl'");
+      return reply_err(c, "ERR wrong number of arguments for 'ttl' command");
     int64_t ttl = ar_ttl(core, argv[1].p, argv[1].len);
     core->ops++;
     return reply_int(c, ttl);
   }
+  if (cmd_eq(cmd, clen, "persist")) {
+    if (argc != 2)
+      return reply_err(c, "ERR wrong number of arguments for 'persist' command");
+    /* ar_expire with 0 clears the TTL — that is what PERSIST does. */
+    int ok = ar_expire(core, argv[1].p, argv[1].len, 0);
+    core->ops++;
+    if (ok)
+      repl_propagate(core, argv, argc);
+    return reply_int(c, ok ? 1 : 0);
+  }
   if (cmd_eq(cmd, clen, "pttl")) {
     if (argc != 2)
-      return reply_err(c, "ERR wrong number of arguments for 'pttl'");
+      return reply_err(c, "ERR wrong number of arguments for 'pttl' command");
     int64_t ttl = ar_pttl(core, argv[1].p, argv[1].len);
     core->ops++;
     return reply_int(c, ttl);
   }
   if (cmd_eq(cmd, clen, "pexpire")) {
     if (argc != 3)
-      return reply_err(c, "ERR wrong number of arguments for 'pexpire'");
+      return reply_err(c, "ERR wrong number of arguments for 'pexpire' command");
     char nbuf[32];
     if (argv[2].len == 0 || argv[2].len >= sizeof(nbuf))
       return reply_err(c, "ERR value is not an integer or out of range");
@@ -1627,7 +1643,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   }
   if (cmd_eq(cmd, clen, "expireat")) {
     if (argc != 3)
-      return reply_err(c, "ERR wrong number of arguments for 'expireat'");
+      return reply_err(c, "ERR wrong number of arguments for 'expireat' command");
     char nbuf[32];
     if (argv[2].len == 0 || argv[2].len >= sizeof(nbuf))
       return reply_err(c, "ERR value is not an integer or out of range");
@@ -1642,7 +1658,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   }
   if (cmd_eq(cmd, clen, "pexpireat")) {
     if (argc != 3)
-      return reply_err(c, "ERR wrong number of arguments for 'pexpireat'");
+      return reply_err(c, "ERR wrong number of arguments for 'pexpireat' command");
     char nbuf[32];
     if (argv[2].len == 0 || argv[2].len >= sizeof(nbuf))
       return reply_err(c, "ERR value is not an integer or out of range");
@@ -1674,7 +1690,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   }
   if (cmd_eq(cmd, clen, "append")) {
     if (argc != 3)
-      return reply_err(c, "ERR wrong number of arguments for 'append'");
+      return reply_err(c, "ERR wrong number of arguments for 'append' command");
     int wt = 0;
     int64_t nlen =
         ar_append(core, argv[1].p, argv[1].len, argv[2].p, argv[2].len, &wt);
@@ -1688,7 +1704,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   }
   if (cmd_eq(cmd, clen, "strlen")) {
     if (argc != 2)
-      return reply_err(c, "ERR wrong number of arguments for 'strlen'");
+      return reply_err(c, "ERR wrong number of arguments for 'strlen' command");
     int wt = 0;
     int64_t n = ar_strlen(core, argv[1].p, argv[1].len, &wt);
     if (wt)
@@ -1721,7 +1737,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   }
   if (cmd_eq(cmd, clen, "exists")) {
     if (argc < 2)
-      return reply_err(c, "ERR wrong number of arguments for 'exists'");
+      return reply_err(c, "ERR wrong number of arguments for 'exists' command");
     int64_t n = 0;
     for (int i = 1; i < argc; ++i) {
       if (ar_exists_bin(core, argv[i].p, argv[i].len))
@@ -1734,7 +1750,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
     /* Redis parity: missing OR typed (HASH/LIST/ZSET) → null bulk per slot,
      * not WRONGTYPE on the whole command. */
     if (argc < 2)
-      return reply_err(c, "ERR wrong number of arguments for 'mget'");
+      return reply_err(c, "ERR wrong number of arguments for 'mget' command");
     char hdr[32];
     int hn = snprintf(hdr, sizeof(hdr), "*%d\r\n", argc - 1);
     if (wbuf_append(c, hdr, (size_t)hn) < 0)
@@ -1755,7 +1771,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   }
   if (cmd_eq(cmd, clen, "mset")) {
     if (argc < 3 || ((argc - 1) % 2) != 0)
-      return reply_err(c, "ERR wrong number of arguments for 'mset'");
+      return reply_err(c, "ERR wrong number of arguments for 'mset' command");
     for (int i = 1; i + 1 < argc; i += 2) {
       core->ops++;
       core->sets++;
@@ -1768,7 +1784,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   }
   if (cmd_eq(cmd, clen, "incr")) {
     if (argc != 2)
-      return reply_err(c, "ERR wrong number of arguments for 'incr'");
+      return reply_err(c, "ERR wrong number of arguments for 'incr' command");
     int ok = 0;
     int64_t v = ar_incr(core, argv[1].p, argv[1].len, 1, &ok);
     if (!ok)
@@ -1778,7 +1794,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   }
   if (cmd_eq(cmd, clen, "decr")) {
     if (argc != 2)
-      return reply_err(c, "ERR wrong number of arguments for 'decr'");
+      return reply_err(c, "ERR wrong number of arguments for 'decr' command");
     int ok = 0;
     int64_t v = ar_incr(core, argv[1].p, argv[1].len, -1, &ok);
     if (!ok)
@@ -1788,7 +1804,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   }
   if (cmd_eq(cmd, clen, "incrby")) {
     if (argc != 3)
-      return reply_err(c, "ERR wrong number of arguments for 'incrby'");
+      return reply_err(c, "ERR wrong number of arguments for 'incrby' command");
     char nbuf[32];
     if (argv[2].len == 0 || argv[2].len >= sizeof(nbuf))
       return reply_err(c, "ERR value is not an integer or out of range");
@@ -1807,7 +1823,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   }
   if (cmd_eq(cmd, clen, "decrby")) {
     if (argc != 3)
-      return reply_err(c, "ERR wrong number of arguments for 'decrby'");
+      return reply_err(c, "ERR wrong number of arguments for 'decrby' command");
     char nbuf[32];
     if (argv[2].len == 0 || argv[2].len >= sizeof(nbuf))
       return reply_err(c, "ERR value is not an integer or out of range");
@@ -1826,10 +1842,10 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   }
   if (cmd_eq(cmd, clen, "dbsize")) {
     if (argc != 1)
-      return reply_err(c, "ERR wrong number of arguments for 'dbsize'");
+      return reply_err(c, "ERR wrong number of arguments for 'dbsize' command");
     return reply_int(c, (int64_t)ar_dbsize(core));
   }
-  if (cmd_eq(cmd, clen, "flushdb")) {
+  if (cmd_eq(cmd, clen, "flushdb") || cmd_eq(cmd, clen, "flushall")) {
     ar_flushdb(core);
     repl_propagate(core, argv, argc);
     return reply_ok(c);
@@ -1866,12 +1882,12 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
         return reply_err(c, "ERR bad samples");
       return reply_ok(c);
     }
-    return reply_err(c, "ERR wrong number of arguments for 'evict'");
+    return reply_err(c, "ERR wrong number of arguments for 'evict' command");
   }
   /* Ops — CLIENT LIST / ID / SETNAME / KILL (Redis-ish subset). */
   if (cmd_eq(cmd, clen, "client")) {
     if (argc < 2)
-      return reply_err(c, "ERR wrong number of arguments for 'client'");
+      return reply_err(c, "ERR wrong number of arguments for 'client' command");
     if (cmd_eq(argv[1].p, argv[1].len, "list")) {
       if (argc != 2)
         return reply_err(c, "ERR wrong number of arguments for 'client|list'");
@@ -2005,7 +2021,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   /* P1.1 — CONFIG GET/SET (+ REWRITE persist). */
   if (cmd_eq(cmd, clen, "config")) {
     if (argc < 2)
-      return reply_err(c, "ERR wrong number of arguments for 'config'");
+      return reply_err(c, "ERR wrong number of arguments for 'config' command");
     if (cmd_eq(argv[1].p, argv[1].len, "get")) {
       if (argc != 3)
         return reply_err(c, "ERR wrong number of arguments for 'config|get'");
@@ -2481,7 +2497,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
         return reply_err(c, "ERR bad sample-pct");
       return reply_ok(c);
     }
-    return reply_err(c, "ERR wrong number of arguments for 'shadow'");
+    return reply_err(c, "ERR wrong number of arguments for 'shadow' command");
   }
   /* A9: HOTCOLD [soft-cap-pct <n>|soft-cap-min <n>|promote-on-get <yes|no>] */
   if (cmd_eq(cmd, clen, "hotcold") || cmd_eq(cmd, clen, "hot_cold")) {
@@ -2537,7 +2553,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
         return reply_err(c, "ERR bad promote-on-get");
       return reply_ok(c);
     }
-    return reply_err(c, "ERR wrong number of arguments for 'hotcold'");
+    return reply_err(c, "ERR wrong number of arguments for 'hotcold' command");
   }
   /* M12: POLICY prefix profile | POLICY (list hints) */
   if (cmd_eq(cmd, clen, "policy")) {
@@ -2584,7 +2600,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
         return reply_err(c, "ERR policy");
       return reply_ok(c);
     }
-    return reply_err(c, "ERR wrong number of arguments for 'policy'");
+    return reply_err(c, "ERR wrong number of arguments for 'policy' command");
   }
   /* MVP M4: PIN key | UNPIN key | PIN (list) */
   if (cmd_eq(cmd, clen, "pin")) {
@@ -2614,11 +2630,11 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
         return reply_err(c, "ERR pin failed (missing key?)");
       return reply_ok(c);
     }
-    return reply_err(c, "ERR wrong number of arguments for 'pin'");
+    return reply_err(c, "ERR wrong number of arguments for 'pin' command");
   }
   if (cmd_eq(cmd, clen, "unpin")) {
     if (argc != 2)
-      return reply_err(c, "ERR wrong number of arguments for 'unpin'");
+      return reply_err(c, "ERR wrong number of arguments for 'unpin' command");
     if (!ar_core_unpin(core, argv[1].p, argv[1].len))
       return reply_int(c, 0);
     return reply_int(c, 1);
@@ -2649,7 +2665,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
         return reply_err(c, "ERR bad layout (want flat|hot_cold)");
       return reply_ok(c);
     }
-    return reply_err(c, "ERR wrong number of arguments for 'layout'");
+    return reply_err(c, "ERR wrong number of arguments for 'layout' command");
   }
   /* Iteration 7 stretch: PLUGIN [path] — query or live-reload eviction .so
    * without dropping the listen socket (swap between commands). */
@@ -2684,7 +2700,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
         return reply_err(c, "ERR plugin load failed");
       return reply_ok(c);
     }
-    return reply_err(c, "ERR wrong number of arguments for 'plugin'");
+    return reply_err(c, "ERR wrong number of arguments for 'plugin' command");
   }
 
 
@@ -2692,7 +2708,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   /* ---- P3.16c ZSET (sorted array, O(n) insert) ---- */
   if (cmd_eq(cmd, clen, "zadd")) {
     if (argc < 4 || ((argc - 2) % 2) != 0)
-      return reply_err(c, "ERR wrong number of arguments for 'zadd'");
+      return reply_err(c, "ERR wrong number of arguments for 'zadd' command");
     int np = (argc - 2) / 2;
     if (np > 64)
       return reply_err(c, "ERR too many members");
@@ -2720,7 +2736,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   }
   if (cmd_eq(cmd, clen, "zscore")) {
     if (argc != 3)
-      return reply_err(c, "ERR wrong number of arguments for 'zscore'");
+      return reply_err(c, "ERR wrong number of arguments for 'zscore' command");
     int wt = 0;
     size_t ol = 0;
     char* v = ar_zset_zscore(core, argv[1].p, argv[1].len, argv[2].p,
@@ -2736,7 +2752,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   }
   if (cmd_eq(cmd, clen, "zrem")) {
     if (argc < 3)
-      return reply_err(c, "ERR wrong number of arguments for 'zrem'");
+      return reply_err(c, "ERR wrong number of arguments for 'zrem' command");
     int nm = argc - 2;
     if (nm > 64)
       return reply_err(c, "ERR too many members");
@@ -2757,7 +2773,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   }
   if (cmd_eq(cmd, clen, "zcard")) {
     if (argc != 2)
-      return reply_err(c, "ERR wrong number of arguments for 'zcard'");
+      return reply_err(c, "ERR wrong number of arguments for 'zcard' command");
     int wt = 0;
     int64_t n = ar_zset_zcard(core, argv[1].p, argv[1].len, &wt);
     if (wt || n < 0)
@@ -2768,7 +2784,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   if (cmd_eq(cmd, clen, "zpopmin") || cmd_eq(cmd, clen, "zpopmax")) {
     int from_min = cmd_eq(cmd, clen, "zpopmin");
     if (argc < 2 || argc > 3)
-      return reply_err(c, "ERR wrong number of arguments for 'zpopmin'");
+      return reply_err(c, "ERR wrong number of arguments for 'zpopmin' command");
     int count = 1;
     if (argc == 3) {
       char nbuf[32];
@@ -2829,7 +2845,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   }
   if (cmd_eq(cmd, clen, "zrange")) {
     if (argc < 4 || argc > 5)
-      return reply_err(c, "ERR wrong number of arguments for 'zrange'");
+      return reply_err(c, "ERR wrong number of arguments for 'zrange' command");
     int withscores = 0;
     if (argc == 5) {
       if (!cmd_eq(argv[4].p, argv[4].len, "withscores"))
@@ -2891,7 +2907,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   }
   if (cmd_eq(cmd, clen, "zrangebyscore")) {
     if (argc < 4)
-      return reply_err(c, "ERR wrong number of arguments for 'zrangebyscore'");
+      return reply_err(c, "ERR wrong number of arguments for 'zrangebyscore' command");
     double minv, maxv;
     int minex = 0, maxex = 0;
     if (!parse_score_bound(argv[2].p, argv[2].len, &minv, &minex) ||
@@ -2979,8 +2995,8 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   if (cmd_eq(cmd, clen, "lpush") || cmd_eq(cmd, clen, "rpush")) {
     if (argc < 3)
       return reply_err(c, cmd_eq(cmd, clen, "lpush")
-                              ? "ERR wrong number of arguments for 'lpush'"
-                              : "ERR wrong number of arguments for 'rpush'");
+                              ? "ERR wrong number of arguments for 'lpush' command"
+                              : "ERR wrong number of arguments for 'rpush' command");
     int left = cmd_eq(cmd, clen, "lpush");
     int nv = argc - 2;
     const char* vals[64];
@@ -3003,8 +3019,8 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   if (cmd_eq(cmd, clen, "lpop") || cmd_eq(cmd, clen, "rpop")) {
     if (argc != 2)
       return reply_err(c, cmd_eq(cmd, clen, "lpop")
-                              ? "ERR wrong number of arguments for 'lpop'"
-                              : "ERR wrong number of arguments for 'rpop'");
+                              ? "ERR wrong number of arguments for 'lpop' command"
+                              : "ERR wrong number of arguments for 'rpop' command");
     int left = cmd_eq(cmd, clen, "lpop");
     int wt = 0;
     size_t ol = 0;
@@ -3021,7 +3037,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   }
   if (cmd_eq(cmd, clen, "llen")) {
     if (argc != 2)
-      return reply_err(c, "ERR wrong number of arguments for 'llen'");
+      return reply_err(c, "ERR wrong number of arguments for 'llen' command");
     int wt = 0;
     int64_t n = ar_list_llen(core, argv[1].p, argv[1].len, &wt);
     if (wt || n < 0)
@@ -3031,7 +3047,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   }
   if (cmd_eq(cmd, clen, "lindex")) {
     if (argc != 3)
-      return reply_err(c, "ERR wrong number of arguments for 'lindex'");
+      return reply_err(c, "ERR wrong number of arguments for 'lindex' command");
     char nbuf[32];
     if (argv[2].len == 0 || argv[2].len >= sizeof(nbuf))
       return reply_err(c, "ERR value is not an integer or out of range");
@@ -3056,7 +3072,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   }
   if (cmd_eq(cmd, clen, "lrange")) {
     if (argc != 4)
-      return reply_err(c, "ERR wrong number of arguments for 'lrange'");
+      return reply_err(c, "ERR wrong number of arguments for 'lrange' command");
     char nbuf[32];
     long long start, stop;
     char* end = NULL;
@@ -3109,7 +3125,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   }
   if (cmd_eq(cmd, clen, "lrem")) {
     if (argc != 4)
-      return reply_err(c, "ERR wrong number of arguments for 'lrem'");
+      return reply_err(c, "ERR wrong number of arguments for 'lrem' command");
     char nbuf[32];
     if (argv[2].len == 0 || argv[2].len >= sizeof(nbuf))
       return reply_err(c, "ERR value is not an integer or out of range");
@@ -3131,7 +3147,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   }
   if (cmd_eq(cmd, clen, "ltrim")) {
     if (argc != 4)
-      return reply_err(c, "ERR wrong number of arguments for 'ltrim'");
+      return reply_err(c, "ERR wrong number of arguments for 'ltrim' command");
     char nbuf[32];
     long long start, stop;
     char* end = NULL;
@@ -3161,7 +3177,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   /* ---- P3.16a HASH ---- */
   if (cmd_eq(cmd, clen, "type")) {
     if (argc != 2)
-      return reply_err(c, "ERR wrong number of arguments for 'type'");
+      return reply_err(c, "ERR wrong number of arguments for 'type' command");
     size_t b = 0;
     int tier = 0;
     ArEntry* e = ar_find_entry_ex(core, argv[1].p, argv[1].len, &b, &tier);
@@ -3172,7 +3188,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   }
   if (cmd_eq(cmd, clen, "hset")) {
     if (argc < 4 || ((argc - 2) % 2) != 0)
-      return reply_err(c, "ERR wrong number of arguments for 'hset'");
+      return reply_err(c, "ERR wrong number of arguments for 'hset' command");
     int npairs = (argc - 2) / 2;
     const char* fields[64];
     size_t flens[64];
@@ -3198,7 +3214,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   }
   if (cmd_eq(cmd, clen, "hget")) {
     if (argc != 3)
-      return reply_err(c, "ERR wrong number of arguments for 'hget'");
+      return reply_err(c, "ERR wrong number of arguments for 'hget' command");
     int wt = 0;
     size_t ol = 0;
     char* v = ar_hash_hget(core, argv[1].p, argv[1].len, argv[2].p, argv[2].len,
@@ -3213,7 +3229,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   }
   if (cmd_eq(cmd, clen, "hmget")) {
     if (argc < 3)
-      return reply_err(c, "ERR wrong number of arguments for 'hmget'");
+      return reply_err(c, "ERR wrong number of arguments for 'hmget' command");
     int wt = 0;
     ArEntry* e =
         ar_entry_get_typed(core, argv[1].p, argv[1].len, AR_TYPE_HASH, NULL, NULL,
@@ -3250,7 +3266,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   }
   if (cmd_eq(cmd, clen, "hgetall")) {
     if (argc != 2)
-      return reply_err(c, "ERR wrong number of arguments for 'hgetall'");
+      return reply_err(c, "ERR wrong number of arguments for 'hgetall' command");
     int wt = 0;
     ArEntry* e =
         ar_entry_get_typed(core, argv[1].p, argv[1].len, AR_TYPE_HASH, NULL, NULL,
@@ -3278,7 +3294,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   }
   if (cmd_eq(cmd, clen, "hdel")) {
     if (argc < 3)
-      return reply_err(c, "ERR wrong number of arguments for 'hdel'");
+      return reply_err(c, "ERR wrong number of arguments for 'hdel' command");
     int nf = argc - 2;
     const char* fields[64];
     size_t flens[64];
@@ -3300,7 +3316,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   /* ---- SET type (SADD / SREM / SMEMBERS / SISMEMBER / SCARD / SPOP) ---- */
   if (cmd_eq(cmd, clen, "sadd")) {
     if (argc < 3)
-      return reply_err(c, "ERR wrong number of arguments for 'sadd'");
+      return reply_err(c, "ERR wrong number of arguments for 'sadd' command");
     int nm = argc - 2;
     if (nm > 64)
       return reply_err(c, "ERR too many members");
@@ -3322,7 +3338,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   }
   if (cmd_eq(cmd, clen, "srem")) {
     if (argc < 3)
-      return reply_err(c, "ERR wrong number of arguments for 'srem'");
+      return reply_err(c, "ERR wrong number of arguments for 'srem' command");
     int nm = argc - 2;
     if (nm > 64)
       return reply_err(c, "ERR too many members");
@@ -3342,7 +3358,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   }
   if (cmd_eq(cmd, clen, "sismember")) {
     if (argc != 3)
-      return reply_err(c, "ERR wrong number of arguments for 'sismember'");
+      return reply_err(c, "ERR wrong number of arguments for 'sismember' command");
     int wt = 0;
     int hit = ar_set_sismember(core, argv[1].p, argv[1].len, argv[2].p,
                                argv[2].len, &wt);
@@ -3352,7 +3368,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   }
   if (cmd_eq(cmd, clen, "scard")) {
     if (argc != 2)
-      return reply_err(c, "ERR wrong number of arguments for 'scard'");
+      return reply_err(c, "ERR wrong number of arguments for 'scard' command");
     int wt = 0;
     int64_t n = ar_set_scard(core, argv[1].p, argv[1].len, &wt);
     if (wt || n < 0)
@@ -3361,7 +3377,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   }
   if (cmd_eq(cmd, clen, "smembers")) {
     if (argc != 2)
-      return reply_err(c, "ERR wrong number of arguments for 'smembers'");
+      return reply_err(c, "ERR wrong number of arguments for 'smembers' command");
     int wt = 0;
     char** vals = NULL;
     size_t* vlens = NULL;
@@ -3393,7 +3409,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   }
   if (cmd_eq(cmd, clen, "spop")) {
     if (argc < 2 || argc > 3)
-      return reply_err(c, "ERR wrong number of arguments for 'spop'");
+      return reply_err(c, "ERR wrong number of arguments for 'spop' command");
     int wt = 0;
     char* out = NULL;
     size_t outlen = 0;
@@ -3452,7 +3468,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
       break;
     }
     if (i >= argc)
-      return reply_err(c, "ERR wrong number of arguments for 'xadd' command");
+      return reply_err(c, "ERR wrong number of arguments for 'xadd' command command");
     int auto_id = 0;
     uint64_t id_ms = 0, id_seq = 0;
     if (argv[i].len == 1 && argv[i].p[0] == '*') {
@@ -3463,7 +3479,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
     i++;
     int nfields = argc - i;
     if (nfields <= 0 || (nfields % 2) != 0)
-      return reply_err(c, "ERR wrong number of arguments for 'xadd' command");
+      return reply_err(c, "ERR wrong number of arguments for 'xadd' command command");
     int np = nfields / 2;
     if (np > 64)
       return reply_err(c, "ERR too many fields");
@@ -3496,7 +3512,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   }
   if (cmd_eq(cmd, clen, "xlen")) {
     if (argc != 2)
-      return reply_err(c, "ERR wrong number of arguments for 'xlen'");
+      return reply_err(c, "ERR wrong number of arguments for 'xlen' command");
     int wt = 0;
     int64_t n = ar_stream_xlen(core, argv[1].p, argv[1].len, &wt);
     if (wt || n < 0)
@@ -3506,7 +3522,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   if (cmd_eq(cmd, clen, "xrange")) {
     /* XRANGE key start end [COUNT n] */
     if (argc < 4 || argc > 6)
-      return reply_err(c, "ERR wrong number of arguments for 'xrange'");
+      return reply_err(c, "ERR wrong number of arguments for 'xrange' command");
     uint64_t from_ms = 0, from_seq = 0, to_ms = 0, to_seq = 0;
     if (argv[2].len == 1 && argv[2].p[0] == '-') {
       from_ms = 0;
@@ -3723,7 +3739,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   }
   if (cmd_eq(cmd, clen, "hexists")) {
     if (argc != 3)
-      return reply_err(c, "ERR wrong number of arguments for 'hexists'");
+      return reply_err(c, "ERR wrong number of arguments for 'hexists' command");
     int wt = 0;
     int ex = ar_hash_hexists(core, argv[1].p, argv[1].len, argv[2].p, argv[2].len,
                              &wt);
@@ -3733,7 +3749,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   }
   if (cmd_eq(cmd, clen, "hlen")) {
     if (argc != 2)
-      return reply_err(c, "ERR wrong number of arguments for 'hlen'");
+      return reply_err(c, "ERR wrong number of arguments for 'hlen' command");
     int wt = 0;
     int64_t n = ar_hash_hlen(core, argv[1].p, argv[1].len, &wt);
     if (wt || n < 0)
@@ -3742,7 +3758,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   }
   if (cmd_eq(cmd, clen, "hincrby")) {
     if (argc != 4)
-      return reply_err(c, "ERR wrong number of arguments for 'hincrby'");
+      return reply_err(c, "ERR wrong number of arguments for 'hincrby' command");
     char nbuf[32];
     if (argv[3].len == 0 || argv[3].len >= sizeof(nbuf))
       return reply_err(c, "ERR value is not an integer or out of range");
@@ -3765,7 +3781,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   if (cmd_eq(cmd, clen, "hscan")) {
     /* HSCAN key cursor [MATCH pattern] [COUNT count] */
     if (argc < 3)
-      return reply_err(c, "ERR wrong number of arguments for 'hscan'");
+      return reply_err(c, "ERR wrong number of arguments for 'hscan' command");
     char cbuf[32];
     if (argv[2].len == 0 || argv[2].len >= sizeof(cbuf))
       return reply_err(c, "ERR invalid cursor");
@@ -3847,7 +3863,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   /* ---- P3.17b Pub/Sub ---- */
   if (cmd_eq(cmd, clen, "subscribe")) {
     if (argc < 2)
-      return reply_err(c, "ERR wrong number of arguments for 'subscribe'");
+      return reply_err(c, "ERR wrong number of arguments for 'subscribe' command");
     for (int i = 1; i < argc; ++i) {
       int n = conn_add_sub(c, argv[i].p, argv[i].len);
       if (n < 0)
@@ -3885,7 +3901,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   }
   if (cmd_eq(cmd, clen, "publish")) {
     if (argc != 3)
-      return reply_err(c, "ERR wrong number of arguments for 'publish'");
+      return reply_err(c, "ERR wrong number of arguments for 'publish' command");
     int n = publish_local(core, argv[1].p, argv[1].len, argv[2].p, argv[2].len);
     return reply_int(c, n);
   }
@@ -3893,7 +3909,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   /* Tier-2 SCAN / KEYS — keyspace cursor iteration (all value types). */
   if (cmd_eq(cmd, clen, "scan")) {
     if (argc < 2)
-      return reply_err(c, "ERR wrong number of arguments for 'scan'");
+      return reply_err(c, "ERR wrong number of arguments for 'scan' command");
     char cbuf[32];
     if (argv[1].len == 0 || argv[1].len >= sizeof(cbuf))
       return reply_err(c, "ERR invalid cursor");
@@ -3966,7 +3982,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   }
   if (cmd_eq(cmd, clen, "keys")) {
     if (argc != 2)
-      return reply_err(c, "ERR wrong number of arguments for 'keys'");
+      return reply_err(c, "ERR wrong number of arguments for 'keys' command");
     char** keys = NULL;
     size_t* klens = NULL;
     size_t n = ar_keys(core, argv[1].p, argv[1].len, &keys, &klens);
@@ -3988,15 +4004,15 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
 
   if (cmd_eq(cmd, clen, "slowlog")) {
     if (argc < 2)
-      return reply_err(c, "ERR wrong number of arguments for 'slowlog'");
+      return reply_err(c, "ERR wrong number of arguments for 'slowlog' command");
     if (cmd_eq(argv[1].p, argv[1].len, "len")) {
       if (argc != 2)
-        return reply_err(c, "ERR wrong number of arguments for 'slowlog'");
+        return reply_err(c, "ERR wrong number of arguments for 'slowlog' command");
       return reply_int(c, core->slowlog_len);
     }
     if (cmd_eq(argv[1].p, argv[1].len, "reset")) {
       if (argc != 2)
-        return reply_err(c, "ERR wrong number of arguments for 'slowlog'");
+        return reply_err(c, "ERR wrong number of arguments for 'slowlog' command");
       core->slowlog_len = 0;
       core->slowlog_head = 0;
       return reply_ok(c);
@@ -4016,7 +4032,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
         if (cv < want)
           want = (int)cv;
       } else if (argc != 2) {
-        return reply_err(c, "ERR wrong number of arguments for 'slowlog'");
+        return reply_err(c, "ERR wrong number of arguments for 'slowlog' command");
       }
       int maxl = core->slowlog_max_len;
       if (maxl <= 0)
@@ -4055,7 +4071,26 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
     return reply_err(c, "ERR unknown subcommand for 'slowlog'");
   }
 
-  return reply_err(c, "ERR unknown command");
+  /* Unknown command: Redis names the command and lists its arguments:
+   *   ERR unknown command 'foo', with args beginning with: 'a' 'b'
+   * Build the reply by hand — the message is assembled from the raw argv. */
+  {
+    char msg[1024];
+    int n = snprintf(msg, sizeof(msg), "ERR unknown command '%.*s', with args beginning with: ",
+                     (int)clen, cmd);
+    if (n < 0)
+      return reply_err(c, "ERR unknown command");
+    for (int a = 1; a < argc && n > 0 && (size_t)n < sizeof(msg); a++) {
+      int w = snprintf(msg + n, sizeof(msg) - (size_t)n, "'%.*s' ",
+                       (int)argv[a].len, argv[a].p);
+      if (w < 0)
+        break;
+      n += w;
+    }
+    if ((size_t)n >= sizeof(msg))
+      n = (int)sizeof(msg) - 1;
+    return reply_err(c, msg);
+  }
 }
 
 
