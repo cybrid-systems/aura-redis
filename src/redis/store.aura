@@ -1297,7 +1297,8 @@
       (begin
         (let ((ps pairs))
           (while (lambda () (pair? ps)) (lambda ()
-            (store-set-string! db (car ps) (car (cdr ps)) 0)
+            ; a pair is (key value)
+            (store-set-string! db (car (car ps)) (car (cdr (car ps))) 0)
             (set! ps (cdr (cdr ps))))))
         1))))
 
@@ -1629,7 +1630,8 @@
       (let ((e (store-touch! db key)))
         (if (and e (not (string=? (hash-ref e "t" "") "hash")))
           #f
-          (let ((cur (if e (hash-ref (hash-ref e "v" (hash)) field "") "0"))
+          ; a field that is not there counts as zero, like redis
+          (let ((cur (if e (hash-ref (hash-ref e "v" (hash)) field "0") "0"))
                 (v (string->number cur)))
             (if (not (number? v))
               #f
@@ -1743,9 +1745,9 @@
             (n (length entries)))
         (if (>= n maxlen)
           (let ((kept (list))
-                (i 0))
+                (i (- n maxlen)))
             ; keep the last maxlen entries
-            (while (lambda () (< i (- n maxlen))) (lambda ()
+            (while (lambda () (< i n)) (lambda ()
               (set! kept (cons (list-ref entries i) kept))
               (set! i (+ i 1))))
             (hash-set! e "v" (reverse kept))

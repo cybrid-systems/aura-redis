@@ -11,7 +11,8 @@ AURA_BIN="${AURA_BIN:-$ROOT/.deps/aura/build/aura}"
 # The store suite is the one that guards the typed store ops (SET / ZSET /
 # LIST range). test_resp.aura and test_store_list.aura are the older suites;
 # they run here too so one command covers the pure-Aura surface.
-SUITES=(tests/test_store_types.aura tests/test_store_list.aura tests/test_resp.aura)
+SUITES=(tests/test_store_types.aura tests/test_store_list.aura tests/test_resp.aura
+         tests/test_store_parity.aura)
 
 run_local() {
   local suite="$1"

@@ -158,14 +158,19 @@ def while_forms(lines):
 
 
 def clause_extent(lines, d, starts, k):
-    """The last line of clause k: the one where the depth returns to its start."""
+    """(last_line, expected_depth) for clause k.
+
+    The expected depth is the depth the next clause starts at: a clause that
+    ends somewhere else has lost or gained a paren.
+    """
     i = starts[k]
     end = starts[k + 1] if k + 1 < len(starts) else len(lines)
-    want = d[i][0]
-    for j in range(i, end):
-        if d[j][1] == want and j > i:
-            return j, want
-    return None, want
+    # a top-level clause has to end at depth 0 again
+    want = 0
+    last = end - 1
+    while last > i and not lines[last].strip():
+        last -= 1
+    return last, want
 
 
 def main() -> int:
@@ -179,6 +184,8 @@ def main() -> int:
         starts = clause_starts(lines)
         changed = False
         for k, i in enumerate(starts):
+            if d[i][0] != 0:
+                continue          # a nested define is reported separately
             last, want = clause_extent(lines, d, starts, k)
             if last is None:
                 continue
