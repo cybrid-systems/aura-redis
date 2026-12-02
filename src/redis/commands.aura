@@ -6,6 +6,8 @@
         ascii-cmd=?
         cmd-eq?
         *redis-db*
+        *redis-db-index*
+        use-db!
         *server-start-ms*
         *redis-version*)
 
@@ -13,6 +15,66 @@
 (require "src/redis/store" all:)
 
 (define *redis-db* (store-new))
+; Redis has 16 databases; the engine keeps one store per index and swaps
+; the current one in and out.
+(define *redis-dbs* (hash))
+(define *redis-db-index* 0)
+(define *redis-db-count* 16)
+
+; Switch to database `idx`. Returns #t when the index exists.
+(define (select-db! idx)
+  (if (or (< idx 0) (>= idx *redis-db-count*))
+    #f
+    (begin
+      (hash-set! *redis-dbs* *redis-db-index* *redis-db*)
+      (let ((d (hash-ref *redis-dbs* idx #f)))
+        (if d
+          (begin (set! *redis-db* d) (set! *redis-db-index* idx) #t)
+          (begin
+            (set! *redis-db* (store-new))
+            (set! *redis-db-index* idx)
+#t))))))
+
+; Swap two databases.
+(define (swap-dbs! a b)
+  (if (or (< a 0) (>= a *redis-db-count*) (< b 0) (>= b *redis-db-count*))
+    #f
+    (begin
+      (hash-set! *redis-dbs* *redis-db-index* *redis-db*)
+      (let ((da (hash-ref *redis-dbs* a #f))
+            (db (hash-ref *redis-dbs* b #f)))
+        (hash-set! *redis-dbs* a (if db db (store-new)))
+        (hash-set! *redis-dbs* b (if da da (store-new)))
+        (if (= *redis-db-index* a)
+          (set! *redis-db* (hash-ref *redis-dbs* a))
+          (if (= *redis-db-index* b)
+            (set! *redis-db* (hash-ref *redis-dbs* b))
+            #f)))
+      #t)))
+
+; Use database `idx` for the next command: the current store is the one
+; that index points at.
+(define (use-db! idx)
+  (if (= idx *redis-db-index*)
+    #t
+    (begin
+      (hash-set! *redis-dbs* *redis-db-index* *redis-db*)
+      (let ((d (hash-ref *redis-dbs* idx #f)))
+        (if d
+          (begin (set! *redis-db* d) (set! *redis-db-index* idx) #t)
+          (begin
+            (set! *redis-db* (store-new))
+            (set! *redis-db-index* idx)
+#t))))))
+
+; FLUSHALL clears every database, not just the current one.
+(define (flush-all-dbs!)
+  (let ((ks (hash-keys *redis-dbs*)))
+    (while (lambda () (pair? ks)) (lambda ()
+      (store-flush! (hash-ref *redis-dbs* (car ks)))
+      (set! ks (cdr ks))))
+  (store-flush! *redis-db*)
+#t))
 (define *server-start-ms* (current-time-ms))
 (define *redis-version* "aura-redis-0.2")
 
@@ -394,7 +456,7 @@
 
         ; FLUSHALL is an alias for FLUSHDB — this engine has one keyspace.
         ((cmd-eq? cmd "FLUSHALL")
-         (set! *redis-db* (store-new))
+         (flush-all-dbs!)
          *RESP-OK*)
 
         ((cmd-eq? cmd "TYPE")
@@ -1378,6 +1440,30 @@
                    (set! items (cons (list "bulk" (car ms)) items))
                    (set! ms (cdr ms))))
                  (resp-encode-array (reverse items)))))))
+
+
+        ; SELECT n switches the keyspace to database n.
+        ((cmd-eq? cmd "SELECT")
+         (if (< nargs 2)
+           (resp-encode-error "ERR wrong number of arguments for 'select' command")
+           (let ((idx (string->number (arg-at args 1))))
+             (if (not (number? idx))
+               (resp-encode-error "ERR value is not an integer or out of range")
+               (if (select-db! idx)
+                 *RESP-OK*
+                 (resp-encode-error "ERR DB index is out of range"))))))
+
+        ; SWAPDB a b swaps two databases.
+        ((cmd-eq? cmd "SWAPDB")
+         (if (< nargs 3)
+           (resp-encode-error "ERR wrong number of arguments for 'swapdb' command")
+           (let ((a (string->number (arg-at args 1)))
+                 (b (string->number (arg-at args 2))))
+             (if (or (not (number? a)) (not (number? b)))
+               (resp-encode-error "ERR value is not an integer or out of range")
+               (if (swap-dbs! a b)
+                 *RESP-OK*
+                 (resp-encode-error "ERR DB index is out of range"))))))
 
         (else
          ; Redis: ERR unknown command 'foo', with args beginning with: 'a' 'b'

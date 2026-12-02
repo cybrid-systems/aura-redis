@@ -50,11 +50,16 @@
 ; Per-reply tcp-send: no O(n^2) join of pipeline replies; measured faster
 ; than batched join+send for memtier pipeline=16.
 ; Returns (list remaining-buffer should-quit)
-(define (process-buffer sock buf)
+; `dbidx` is the connection's selected database. The engine keeps one store
+; per index and swaps the current one in before the dispatch, so a SELECT on
+; one connection does not move another one.
+(define (process-buffer sock buf dbidx0)
   (let ((done #f)
         (quit #f)
         (pos 0)
-        (n (string-length buf)))
+        (n (string-length buf))
+        ; a parameter cannot be set!, so the index lives in a let
+        (dbidx dbidx0))
     (while (lambda () (not done))
       (lambda ()
         (if (>= pos n)
@@ -82,13 +87,17 @@
                     ; in Redis — skip it instead of answering.
                     (if (pair? args)
                       (begin
+                        ; the connection's database before the dispatch
+                        (use-db! dbidx)
                         (tcp-send sock
                                   (try (cmd-dispatch args)
                                        (catch e (resp-encode-error "ERR internal error"))))
+                        ; SELECT may have moved it
+                        (set! dbidx *redis-db-index*)
                         (if (cmd-eq? (car args) "QUIT")
                           (begin (set! quit #t) (set! done #t)))))
                     (set! pos next)))))))))
-    (list (if (>= pos n) "" (substring buf pos n)) quit)))
+    (list (if (>= pos n) "" (substring buf pos n)) quit dbidx)))
 
 ; Wait for the next chunk from a client.
 ;
@@ -111,6 +120,7 @@
 ; Serve one client.
 (define (serve-client sock)
   (let ((buf "")
+        (dbidx 0)
         (alive #t))
     (while (lambda () alive)
       (lambda ()
@@ -125,8 +135,9 @@
              (set! alive #f))
             (else
              (set! buf (buf-append buf chunk))
-             (let ((r (process-buffer sock buf)))
+             (let ((r (process-buffer sock buf dbidx)))
                (set! buf (car r))
+               (set! dbidx (car (cdr (cdr r))))
                (if (car (cdr r))
                  (set! alive #f))))))))
     (tcp-close sock)
