@@ -1134,6 +1134,143 @@ static int config_set_ok(ArCore* core, ArConn* c) {
   return reply_ok(c);
 }
 
+
+/* SINTER / SUNION / SDIFF over one or more sets.
+ *
+ * The members of every key are collected first; a key that holds another
+ * type is a wrong type, a key that is missing contributes an empty set.
+ * The result keeps the order of the first set, like redis.
+ *
+ * Returns 0 on success (the caller frees the members), -1 for a wrong type
+ * and -2 when the allocation failed.
+ */
+static int set_op_collect(ArCore* core, const char* op, Arg* argv, int argc,
+                          char*** outp, size_t** outlensp, int* noutp) {
+  *outp = NULL;
+  *outlensp = NULL;
+  *noutp = 0;
+  int nkeys = argc - 1;
+  if (nkeys < 1)
+    return -2;
+  char*** vals = (char***)calloc((size_t)nkeys, sizeof(char**));
+  size_t** lens = (size_t**)calloc((size_t)nkeys, sizeof(size_t*));
+  int* counts = (int*)calloc((size_t)nkeys, sizeof(int));
+  if (!vals || !lens || !counts) {
+    free(vals);
+    free(lens);
+    free(counts);
+    return -2;
+  }
+  int wt = 0;
+  int rc = 0;
+  for (int i = 0; i < nkeys; ++i) {
+    char** v = NULL;
+    size_t* l = NULL;
+    int n = 0;
+    int got = ar_set_smembers(core, argv[i + 1].p, argv[i + 1].len, &v, &l, &n, &wt);
+    if (wt || got < 0) {
+      rc = -1;
+      free(v);
+      free(l);
+      break;
+    }
+    vals[i] = v;
+    lens[i] = l;
+    counts[i] = n;
+  }
+  if (rc == 0) {
+    int inter = strcmp(op, "sinter") == 0;
+    int diff = strcmp(op, "sdiff") == 0;
+    int cap = counts[0];
+    char** out = (char**)calloc((size_t)(cap ? cap : 1), sizeof(char*));
+    size_t* outlens = (size_t*)calloc((size_t)(cap ? cap : 1), sizeof(size_t));
+    int nout = 0;
+    if (!out || !outlens) {
+      rc = -2;
+    } else {
+      for (int i = 0; i < counts[0]; ++i) {
+        int in_all = 1;
+        int in_none = 0;
+        for (int k = 1; k < nkeys; ++k) {
+          int found = 0;
+          for (int j = 0; j < counts[k]; ++j) {
+            if (lens[k][j] == lens[0][i] &&
+                memcmp(vals[k][j], vals[0][i], lens[0][i]) == 0) {
+              found = 1;
+              break;
+            }
+          }
+          if (found)
+            in_none = 1;
+          else
+            in_all = 0;
+        }
+        int keep = inter ? (in_all || nkeys == 1) : (diff ? !in_none : 1);
+        if (!keep)
+          continue;
+        out[nout] = ar_xmemdup(vals[0][i], lens[0][i]);
+        if (!out[nout])
+          break;
+        outlens[nout] = lens[0][i];
+        nout++;
+      }
+      *outp = out;
+      *outlensp = outlens;
+      *noutp = nout;
+    }
+  }
+  for (int i = 0; i < nkeys; ++i) {
+    if (!vals[i])
+      continue;
+    for (int j = 0; j < counts[i]; ++j)
+      free(vals[i][j]);
+    free(vals[i]);
+    free(lens[i]);
+  }
+  free(vals);
+  free(lens);
+  free(counts);
+  return rc;
+}
+
+/* the reply for SINTER / SUNION / SDIFF */
+static int set_op_reply(ArCore* core, ArConn* c, const char* op, Arg* argv,
+                        int argc) {
+  if (argc < 2) {
+    char msg[80];
+    snprintf(msg, sizeof(msg), "ERR wrong number of arguments for '%s' command",
+             op);
+    return reply_err(c, msg);
+  }
+  char** out = NULL;
+  size_t* outlens = NULL;
+  int nout = 0;
+  int rc = set_op_collect(core, op, argv, argc, &out, &outlens, &nout);
+  if (rc == -1)
+    return reply_err(
+        c, "WRONGTYPE Operation against a key holding the wrong kind of value");
+  if (rc == -2)
+    return reply_err(c, "ERR out of memory");
+  char hdr[32];
+  int hn = snprintf(hdr, sizeof(hdr), "*%d\r\n", nout);
+  int r = 0;
+  if (hn < 0 || wbuf_append(c, hdr, (size_t)hn) < 0) {
+    r = -1;
+  } else {
+    for (int i = 0; i < nout; ++i) {
+      if (reply_bulk(c, out[i], outlens[i]) < 0) {
+        r = -1;
+        break;
+      }
+    }
+  }
+  for (int i = 0; i < nout; ++i)
+    free(out[i]);
+  free(out);
+  free(outlens);
+  return r;
+}
+
 static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
   if (argc < 1)
     return reply_err(c, "ERR empty command");
@@ -1466,6 +1603,28 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
     /* GETEX key [EX seconds|PX millis|PERSIST] */
     if (argc < 2 || argc > 4)
       return reply_err(c, "ERR wrong number of arguments for 'getex' command");
+    /* redis checks the options before it reads the key */
+    int persist = 0, ex = 0, px = 0;
+    int64_t n = 0;
+    if (argc == 3) {
+      if (cmd_eq(argv[2].p, argv[2].len, "persist"))
+        persist = 1;
+      else
+        return reply_err(c, "ERR syntax error");
+    } else if (argc == 4) {
+      char nbuf[32];
+      if (argv[3].len == 0 || argv[3].len >= sizeof(nbuf))
+        return reply_err(c, "ERR value is not an integer or out of range");
+      memcpy(nbuf, argv[3].p, argv[3].len);
+      nbuf[argv[3].len] = '\0';
+      n = (int64_t)atoll(nbuf);
+      if (cmd_eq(argv[2].p, argv[2].len, "ex"))
+        ex = 1;
+      else if (cmd_eq(argv[2].p, argv[2].len, "px"))
+        px = 1;
+      else
+        return reply_err(c, "ERR syntax error");
+    }
     const char* v = NULL;
     size_t vl = 0;
     int gr = get_ptr(core, argv[1].p, argv[1].len, &v, &vl);
@@ -1474,24 +1633,12 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
           c, "WRONGTYPE Operation against a key holding the wrong kind of value");
     if (!gr)
       return reply_null_bulk(c);
-    if (argc == 3 && cmd_eq(argv[2].p, argv[2].len, "persist")) {
+    if (persist)
       ar_expire(core, argv[1].p, argv[1].len, 0);
-    } else if (argc == 4) {
-      char nbuf[32];
-      if (argv[3].len == 0 || argv[3].len >= sizeof(nbuf))
-        return reply_err(c, "ERR value is not an integer or out of range");
-      memcpy(nbuf, argv[3].p, argv[3].len);
-      nbuf[argv[3].len] = '\0';
-      int64_t n = (int64_t)atoll(nbuf);
-      if (cmd_eq(argv[2].p, argv[2].len, "ex"))
-        ar_expire(core, argv[1].p, argv[1].len, n);
-      else if (cmd_eq(argv[2].p, argv[2].len, "px"))
-        ar_pexpire(core, argv[1].p, argv[1].len, n);
-      else
-        return reply_err(c, "ERR syntax error");
-    } else if (argc == 3) {
-      return reply_err(c, "ERR syntax error");
-    }
+    else if (ex)
+      ar_expire(core, argv[1].p, argv[1].len, n);
+    else if (px)
+      ar_pexpire(core, argv[1].p, argv[1].len, n);
     repl_propagate(core, argv, argc);
     return reply_bulk(c, v, vl);
   }
@@ -1616,6 +1763,9 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
           c, "WRONGTYPE Operation against a key holding the wrong kind of value");
     size_t curlen = gr ? vl : 0;
     size_t vlen = argv[3].len;
+    /* an empty value changes nothing, like redis */
+    if (vlen == 0)
+      return reply_int(c, 0);
     size_t total = (size_t)off + vlen;
     if (total > curlen)
       total = total; /* the value grows to the offset + the new bytes */
@@ -1811,12 +1961,12 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
       return reply_err(c, "ERR wrong number of arguments for 'setex' command");
     char nbuf[32];
     if (argv[2].len == 0 || argv[2].len >= sizeof(nbuf))
-      return reply_err(c, "ERR invalid expire time in 'setex'");
+      return reply_err(c, "ERR invalid expire time in 'setex' command");
     memcpy(nbuf, argv[2].p, argv[2].len);
     nbuf[argv[2].len] = '\0';
     int64_t sec = (int64_t)atoll(nbuf);
     if (sec <= 0)
-      return reply_err(c, "ERR invalid expire time in 'setex'");
+      return reply_err(c, "ERR invalid expire time in 'setex' command");
     if (!ar_set_bin_ex(core, argv[1].p, argv[1].len, argv[3].p, argv[3].len,
                        sec))
       return reply_err(c, "ERR OOM");
@@ -1829,12 +1979,12 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
       return reply_err(c, "ERR wrong number of arguments for 'psetex' command");
     char nbuf[32];
     if (argv[2].len == 0 || argv[2].len >= sizeof(nbuf))
-      return reply_err(c, "ERR invalid expire time in 'psetex'");
+      return reply_err(c, "ERR invalid expire time in 'psetex' command");
     memcpy(nbuf, argv[2].p, argv[2].len);
     nbuf[argv[2].len] = '\0';
     int64_t ms = (int64_t)atoll(nbuf);
     if (ms <= 0)
-      return reply_err(c, "ERR invalid expire time in 'psetex'");
+      return reply_err(c, "ERR invalid expire time in 'psetex' command");
     if (!ar_set_bin_px(core, argv[1].p, argv[1].len, argv[3].p, argv[3].len,
                        ms))
       return reply_err(c, "ERR OOM");
@@ -1888,6 +2038,7 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
     int64_t sec = (int64_t)atoll(nbuf);
     int nx = 0, xx = 0, gt = 0, lt = 0;
     if (argc == 4) {
+      /* redis takes the option in any case and names the unknown one */
       if (cmd_eq(argv[3].p, argv[3].len, "nx"))
         nx = 1;
       else if (cmd_eq(argv[3].p, argv[3].len, "xx"))
@@ -1896,8 +2047,15 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
         gt = 1;
       else if (cmd_eq(argv[3].p, argv[3].len, "lt"))
         lt = 1;
-      else
-        return reply_err(c, "ERR syntax error");
+      else {
+        char opt[32];
+        size_t n = argv[3].len < sizeof(opt) - 1 ? argv[3].len : sizeof(opt) - 1;
+        memcpy(opt, argv[3].p, n);
+        opt[n] = '\0';
+        char msg[64];
+        snprintf(msg, sizeof(msg), "ERR Unsupported option %s", opt);
+        return reply_err(c, msg);
+      }
     }
     if (nx || xx || gt || lt) {
       int64_t cur = ar_ttl(core, argv[1].p, argv[1].len);
@@ -3494,6 +3652,16 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
       return reply_err(c, isset
                               ? "ERR wrong number of arguments for 'sscan' command"
                               : "ERR wrong number of arguments for 'zscan' command");
+    /* the cursor has to be a number, like redis asks for */
+    if (argv[2].len == 0 || argv[2].len >= 32)
+      return reply_err(c, "ERR invalid cursor");
+    char cbuf[32];
+    memcpy(cbuf, argv[2].p, argv[2].len);
+    cbuf[argv[2].len] = '\0';
+    char* cend = NULL;
+    strtoull(cbuf, &cend, 10);
+    if (!cend || *cend != '\0')
+      return reply_err(c, "ERR invalid cursor");
     int wt = 0;
     char** members = NULL;
     size_t* mlens = NULL;
@@ -3592,17 +3760,18 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
     /* XDEL key id — the number of entries removed. */
     if (argc != 3)
       return reply_err(c, "ERR wrong number of arguments for 'xdel' command");
-    uint64_t ms = 0, seq = 0;
-    if (ar_stream_parse_id(argv[2].p, argv[2].len, &ms, &seq) != 0)
-      return reply_err(c, "ERR Invalid stream ID specified as stream command argument");
     int wt = 0;
     ArEntry* e = ar_entry_get_typed(core, argv[1].p, argv[1].len, AR_TYPE_STREAM,
                                     NULL, NULL, &wt);
     if (wt)
       return reply_err(
           c, "WRONGTYPE Operation against a key holding the wrong kind of value");
+    /* redis looks the key up first: a missing key answers 0 */
     if (!e)
       return reply_int(c, 0);
+    uint64_t ms = 0, seq = 0;
+    if (ar_stream_parse_id(argv[2].p, argv[2].len, &ms, &seq) != 0)
+      return reply_err(c, "ERR Invalid stream ID specified as stream command argument");
     ArStream* st = (ArStream*)e->obj;
     if (!st)
       return reply_int(c, 0);
@@ -3869,8 +4038,9 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
     size_t* slens = (size_t*)calloc(n ? n : 1, sizeof(size_t));
     size_t nn = 0, ns = 0;
     int bad = 0;
-    if (nums && nlens && nvals && strs && slens && l) {
-      for (ArListNode* node = l->head; node; node = node->next) {
+    /* a missing key sorts to an empty list, not to an error */
+    if (nums && nlens && nvals && strs && slens) {
+      for (ArListNode* node = l ? l->head : NULL; node; node = node->next) {
         char buf[64];
         size_t len = node->vlen < sizeof(buf) - 1 ? node->vlen : sizeof(buf) - 1;
         memcpy(buf, node->val, len);
@@ -4941,6 +5111,57 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
     if (wt || n < 0)
       return reply_err(c, "WRONGTYPE Operation against a key holding the wrong kind of value");
     return reply_int(c, n);
+  }
+  if (cmd_eq(cmd, clen, "sinter") || cmd_eq(cmd, clen, "sunion") ||
+      cmd_eq(cmd, clen, "sdiff")) {
+    const char* op = cmd_eq(cmd, clen, "sinter")   ? "sinter"
+                     : cmd_eq(cmd, clen, "sunion") ? "sunion"
+                                                  : "sdiff";
+    return set_op_reply(core, c, op, argv, argc);
+  }
+  if (cmd_eq(cmd, clen, "sinterstore") || cmd_eq(cmd, clen, "sunionstore") ||
+      cmd_eq(cmd, clen, "sdiffstore")) {
+    const char* op = cmd_eq(cmd, clen, "sinterstore")   ? "sinter"
+                     : cmd_eq(cmd, clen, "sunionstore") ? "sunion"
+                                                        : "sdiff";
+    if (argc < 3) {
+      char msg[80];
+      snprintf(msg, sizeof(msg),
+               "ERR wrong number of arguments for '%sstore' command", op);
+      return reply_err(c, msg);
+    }
+    /* the destination is the first key, the sources follow */
+    Arg sub[64];
+    int nsub = argc - 1;
+    if (nsub > 64)
+      nsub = 64;
+    for (int i = 0; i < nsub; ++i)
+      sub[i] = argv[i + 1];
+    char** out = NULL;
+    size_t* outlens = NULL;
+    int nout = 0;
+    int rc = set_op_collect(core, op, sub, nsub + 1, &out, &outlens, &nout);
+    if (rc == -1)
+      return reply_err(
+          c, "WRONGTYPE Operation against a key holding the wrong kind of value");
+    if (rc == -2)
+      return reply_err(c, "ERR out of memory");
+    /* the destination holds the result */
+    int w = 0;
+    ar_del_bin(core, argv[1].p, argv[1].len);
+    for (int i = 0; i < nout; ++i) {
+      const char* mem[1];
+      size_t memlen[1];
+      mem[0] = out[i];
+      memlen[0] = outlens[i];
+      if (ar_set_sadd(core, argv[1].p, argv[1].len, 1, mem, memlen, &w) < 0)
+        break;
+    }
+    for (int i = 0; i < nout; ++i)
+      free(out[i]);
+    free(out);
+    free(outlens);
+    return reply_int(c, nout);
   }
   if (cmd_eq(cmd, clen, "smembers")) {
     if (argc != 2)

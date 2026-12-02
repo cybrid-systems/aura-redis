@@ -743,7 +743,8 @@
             (seq 0)
             (id-too-small #f))
         (if (not (car parsed))
-          (list #f "")
+          ; the id itself is broken — the caller says so
+          (list #f "invalid-id")
           (begin
             (if (string=? id "*")
               (begin

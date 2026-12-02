@@ -204,7 +204,8 @@ INFORMATIONAL = {
     # the popped member is random
     "spop count",
     "srandmember",
-    # a set has no defined order
+    # a set has no defined order: the members come back in the order the
+    # server keeps them, which is its own business
     "sdiff",
     "sinter",
     "sunion",
