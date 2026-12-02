@@ -15,7 +15,11 @@ typedef enum {
   AR_TYPE_HASH = 1,
   AR_TYPE_LIST = 2,
   AR_TYPE_ZSET = 3,
+  AR_TYPE_SET = 4,
+  AR_TYPE_STREAM = 5,
 } ArType;
+
+#define AR_TYPE_COUNT 6
 
 typedef struct ArHashField {
   char* field;
@@ -55,6 +59,51 @@ typedef struct ArZSet {
   size_t len;
   size_t cap;
 } ArZSet;
+
+/* Set: unordered unique members. Bucketed by member hash so membership
+ * tests stay O(1) like the hash type; insertion order is kept in a
+ * separate list so SMEMBERS/SPOP stay deterministic. */
+typedef struct ArSetMember {
+  char* val;
+  size_t vlen;
+  uint64_t hash;
+  struct ArSetMember* next; /* bucket chain */
+  struct ArSetMember* onext; /* insertion order chain */
+} ArSetMember;
+
+typedef struct ArSet {
+  ArSetMember** buckets;
+  size_t nbuckets;
+  size_t nmembers;
+  ArSetMember* head; /* insertion order */
+  ArSetMember* tail;
+} ArSet;
+
+/* STREAM: append-only log of entries, each with an id "<ms>-<seq>" and a
+ * list of field/value pairs. Entries keep insertion order; ids increase. */
+typedef struct ArStreamField {
+  char* name;
+  size_t nlen;
+  char* val;
+  size_t vlen;
+  struct ArStreamField* next;
+} ArStreamField;
+
+typedef struct ArStreamEntry {
+  uint64_t ms;
+  uint64_t seq;
+  ArStreamField* fields;
+  size_t nfields;
+  struct ArStreamEntry* next;
+} ArStreamEntry;
+
+typedef struct ArStream {
+  ArStreamEntry* head;
+  ArStreamEntry* tail;
+  size_t len;
+  uint64_t last_ms;
+  uint64_t last_seq;
+} ArStream;
 
 /* Short keys live in the entry so GET/SET compare does not chase a second
  * allocation. 24 bytes covers memtier keys and typical short names; longer
@@ -192,8 +241,8 @@ struct ArCore {
   uint64_t used_memory;
 
   /* A7 — typed pressure: per-type key counts + memory shares + cheap bigkey */
-  uint64_t type_nkeys[4];  /* string,hash,list,zset */
-  uint64_t type_bytes[4];  /* attributed used_memory share */
+  uint64_t type_nkeys[AR_TYPE_COUNT];  /* string,hash,list,zset,set */
+  uint64_t type_bytes[AR_TYPE_COUNT];  /* attributed used_memory share */
   uint64_t bigkey_bytes;   /* max payload seen */
   uint8_t bigkey_type;     /* ArType of bigkey_bytes */
 
@@ -400,6 +449,36 @@ int ar_zset_zrem(ArCore* core, const char* key, size_t klen,
                  int n, const char** members, const size_t* mlens, int* wrongtype);
 int64_t ar_zset_zcard(ArCore* core, const char* key, size_t klen, int* wrongtype);
 ArZSet* ar_zset_get(ArCore* core, const char* key, size_t klen, int* wrongtype);
+int ar_zset_zpop(ArCore* core, const char* key, size_t klen, int count,
+                 int from_min, char*** out, size_t** outlens, double** scores,
+                 int* wrongtype);
+
+/* SET */
+int ar_set_sadd(ArCore* core, const char* key, size_t klen, int n,
+                const char** vals, const size_t* vlens, int* wrongtype);
+int ar_set_srem(ArCore* core, const char* key, size_t klen, int n,
+                const char** vals, const size_t* vlens, int* wrongtype);
+int ar_set_sismember(ArCore* core, const char* key, size_t klen,
+                     const char* val, size_t vlen, int* wrongtype);
+int64_t ar_set_scard(ArCore* core, const char* key, size_t klen, int* wrongtype);
+int ar_set_smembers(ArCore* core, const char* key, size_t klen, char*** out,
+                    size_t** outlens, int* count, int* wrongtype);
+int ar_set_spop(ArCore* core, const char* key, size_t klen, const char* val,
+                size_t vlen, char** out, size_t* outlen, int* wrongtype);
+
+/* STREAM */
+int ar_stream_parse_id(const char* p, size_t n, uint64_t* ms, uint64_t* seq);
+int ar_stream_format_id(uint64_t ms, uint64_t seq, char* buf, size_t cap);
+int ar_stream_xadd(ArCore* core, const char* key, size_t klen, int auto_id,
+                   uint64_t id_ms, uint64_t id_seq, int nfields,
+                   const char** names, const size_t* nlens, const char** vals,
+                   const size_t* vlens, char* out_id, size_t out_cap,
+                   int* wrongtype);
+int64_t ar_stream_xlen(ArCore* core, const char* key, size_t klen,
+                       int* wrongtype);
+int ar_stream_xrange(ArCore* core, const char* key, size_t klen, uint64_t from_ms,
+                     uint64_t from_seq, uint64_t to_ms, uint64_t to_seq,
+                     int64_t count, ArStreamEntry*** out, int* wrongtype);
 
 /* shared */
 size_t ar_fnv_hash(const char* s, size_t n);

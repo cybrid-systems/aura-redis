@@ -179,6 +179,36 @@ static int write_zset(FILE* f, const ArZSet* z) {
   return 1;
 }
 
+static int write_set(FILE* f, const ArSet* s) {
+  if (!s)
+    return wr_u32(f, 0);
+  if (!wr_u32(f, (uint32_t)s->nmembers))
+    return 0;
+  for (ArSetMember* m = s->head; m; m = m->onext) {
+    if (!wr_blob(f, m->val, m->vlen))
+      return 0;
+  }
+  return 1;
+}
+
+static int write_stream(FILE* f, const ArStream* st) {
+  if (!st)
+    return wr_u32(f, 0);
+  if (!wr_u32(f, (uint32_t)st->len))
+    return 0;
+  for (ArStreamEntry* e = st->head; e; e = e->next) {
+    if (!wr_u64(f, e->ms) || !wr_u64(f, e->seq))
+      return 0;
+    if (!wr_u32(f, (uint32_t)e->nfields))
+      return 0;
+    for (ArStreamField* fl = e->fields; fl; fl = fl->next) {
+      if (!wr_blob(f, fl->name, fl->nlen) || !wr_blob(f, fl->val, fl->vlen))
+        return 0;
+    }
+  }
+  return 1;
+}
+
 static int write_entry_v2(FILE* f, ArEntry* e) {
   if (e->klen > 0x7fffffffu)
     return 0;
@@ -199,6 +229,10 @@ static int write_entry_v2(FILE* f, ArEntry* e) {
       return write_list(f, (const ArList*)e->obj);
     case AR_TYPE_ZSET:
       return write_zset(f, (const ArZSet*)e->obj);
+    case AR_TYPE_SET:
+      return write_set(f, (const ArSet*)e->obj);
+    case AR_TYPE_STREAM:
+      return write_stream(f, (const ArStream*)e->obj);
     default:
       return 0;
   }
@@ -352,6 +386,47 @@ static int drain_list_payload(FILE* f) {
     if (!rd_blob(f, &val, &vlen))
       return 0;
     free(val);
+  }
+  return 1;
+}
+
+static int drain_set_payload(FILE* f) {
+  uint32_t nmembers = 0;
+  if (!rd_u32(f, &nmembers) || nmembers > AURA_RDB_MAX_ELEMS)
+    return 0;
+  for (uint32_t i = 0; i < nmembers; ++i) {
+    char* val = NULL;
+    uint32_t vlen = 0;
+    if (!rd_blob(f, &val, &vlen))
+      return 0;
+    free(val);
+  }
+  return 1;
+}
+
+static int drain_stream_payload(FILE* f) {
+  uint32_t nentries = 0;
+  if (!rd_u32(f, &nentries) || nentries > AURA_RDB_MAX_ELEMS)
+    return 0;
+  for (uint32_t i = 0; i < nentries; ++i) {
+    uint64_t ms = 0, seq = 0;
+    uint32_t nfields = 0;
+    if (!rd_u64(f, &ms) || !rd_u64(f, &seq) ||
+        !rd_u32(f, &nfields) || nfields > AURA_RDB_MAX_ELEMS)
+      return 0;
+    for (uint32_t fl = 0; fl < nfields; ++fl) {
+      char* fname = NULL;
+      uint32_t fnlen = 0;
+      char* fval = NULL;
+      uint32_t fvlen = 0;
+      if (!rd_blob(f, &fname, &fnlen) || !rd_blob(f, &fval, &fvlen)) {
+        free(fname);
+        free(fval);
+        return 0;
+      }
+      free(fname);
+      free(fval);
+    }
   }
   return 1;
 }
@@ -569,6 +644,111 @@ static int load_one_v2(ArCore* core, FILE* f, uint64_t now, uint64_t* loaded,
           break;
         }
         free(member);
+      }
+      if (ok) {
+        if (!apply_expire_abs(core, key, (size_t)klen, exp, now))
+          ok = 0;
+        else
+          (*loaded)++;
+      }
+      break;
+    }
+    case AR_TYPE_SET: {
+      if (expired) {
+        ok = drain_set_payload(f);
+        break;
+      }
+      uint32_t nmembers = 0;
+      if (!rd_u32(f, &nmembers) || nmembers > AURA_RDB_MAX_ELEMS) {
+        ok = 0;
+        break;
+      }
+      for (uint32_t i = 0; i < nmembers; ++i) {
+        char* member = NULL;
+        uint32_t mlen = 0;
+        if (!rd_blob(f, &member, &mlen)) {
+          free(member);
+          ok = 0;
+          break;
+        }
+        const char* members[1] = {member};
+        size_t mlens[1] = {mlen};
+        wt = 0;
+        if (ar_set_sadd(core, key, (size_t)klen, 1, members, mlens, &wt) < 0) {
+          free(member);
+          ok = 0;
+          break;
+        }
+        free(member);
+      }
+      if (ok) {
+        if (!apply_expire_abs(core, key, (size_t)klen, exp, now))
+          ok = 0;
+        else
+          (*loaded)++;
+      }
+      break;
+    }
+    case AR_TYPE_STREAM: {
+      if (expired) {
+        ok = drain_stream_payload(f);
+        break;
+      }
+      uint32_t nentries = 0;
+      if (!rd_u32(f, &nentries) || nentries > AURA_RDB_MAX_ELEMS) {
+        ok = 0;
+        break;
+      }
+      for (uint32_t i = 0; i < nentries; ++i) {
+        uint64_t ms = 0, seq = 0;
+        uint32_t nfields = 0;
+        if (!rd_u64(f, &ms) || !rd_u64(f, &seq) ||
+            !rd_u32(f, &nfields) || nfields > AURA_RDB_MAX_ELEMS ||
+            nfields > 64) {
+          ok = 0;
+          break;
+        }
+        char* names[64];
+        size_t nlens[64];
+        char* vals[64];
+        size_t vlens[64];
+        int nf = 0;
+        int bad = 0;
+        for (uint32_t fl = 0; fl < nfields && !bad; ++fl) {
+          char* fname = NULL;
+          uint32_t fnlen = 0;
+          char* fval = NULL;
+          uint32_t fvlen = 0;
+          if (!rd_blob(f, &fname, &fnlen) || !rd_blob(f, &fval, &fvlen)) {
+            free(fname);
+            free(fval);
+            bad = 1;
+            break;
+          }
+          names[nf] = fname;
+          nlens[nf] = fnlen;
+          vals[nf] = fval;
+          vlens[nf] = fvlen;
+          nf++;
+        }
+        if (!bad && nf > 0) {
+          wt = 0;
+          char idbuf[64];
+          if (ar_stream_xadd(core, key, (size_t)klen, 0, ms, seq, nf,
+                             (const char**)names, nlens, (const char**)vals,
+                             vlens, idbuf, sizeof(idbuf), &wt) < 0)
+            bad = 1;
+        } else if (!bad) {
+          bad = 1; /* an entry with no fields is not a valid stream entry */
+        }
+        for (int fl = 0; fl < nf; ++fl) {
+          free(names[fl]);
+          free(vals[fl]);
+        }
+        if (bad) {
+          ok = 0;
+          break;
+        }
       }
       if (ok) {
         if (!apply_expire_abs(core, key, (size_t)klen, exp, now))

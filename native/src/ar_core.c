@@ -1756,12 +1756,12 @@ int ar_core_has_evict_plugin(ArCore* core) {
 
 /* --- A7 typed pressure --- */
 uint64_t ar_core_type_keys(ArCore* core, int type) {
-  if (!core || type < 0 || type > 3)
+  if (!core || type < 0 || type >= AR_TYPE_COUNT)
     return 0;
   return core->type_nkeys[type];
 }
 uint64_t ar_core_type_bytes(ArCore* core, int type) {
-  if (!core || type < 0 || type > 3)
+  if (!core || type < 0 || type >= AR_TYPE_COUNT)
     return 0;
   return core->type_bytes[type];
 }

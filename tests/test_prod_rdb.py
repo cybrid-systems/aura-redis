@@ -159,7 +159,7 @@ def test_missing_dump_ok() -> None:
 
 
 def test_typed_roundtrip() -> None:
-    """HASH/LIST/ZSET survive SAVE → kill → restart (aura-rdb v2)."""
+    """HASH/LIST/ZSET/SET/STREAM survive SAVE → kill → restart (aura-rdb v2)."""
     datadir = Path(tempfile.mkdtemp(prefix="aura-rdb-typed-"))
     dbfilename = "typed.aura-rdb"
     dump = datadir / dbfilename
@@ -170,6 +170,8 @@ def test_typed_roundtrip() -> None:
                 assert redis_call(sock, "HSET", "h1", "f1", "v1", "f2", "v2") == 2
                 assert redis_call(sock, "RPUSH", "l1", "a", "b", "c") == 3
                 assert redis_call(sock, "ZADD", "z1", "1.5", "m1", "2.5", "m2") == 2
+                assert redis_call(sock, "SADD", "set1", "x", "y", "z") == 3
+                assert redis_call(sock, "XADD", "st1", "1-1", "f", "v") == "1-1"
                 assert redis_call(sock, "SET", "s1", "str") == "OK"
                 assert redis_call(sock, "EXPIRE", "h1", "300") == 1
                 assert redis_call(sock, "SAVE") == "OK"
@@ -195,8 +197,16 @@ def test_typed_roundtrip() -> None:
                 assert redis_call(sock, "ZCARD", "z1") == 2
                 assert redis_call(sock, "ZSCORE", "z1", "m1") == "1.5"
                 assert redis_call(sock, "ZSCORE", "z1", "m2") == "2.5"
+                assert redis_call(sock, "TYPE", "set1") == "set"
+                assert redis_call(sock, "SCARD", "set1") == 3
+                assert sorted(redis_call(sock, "SMEMBERS", "set1")) == ["x", "y", "z"]
+                assert redis_call(sock, "TYPE", "st1") == "stream"
+                assert redis_call(sock, "XLEN", "st1") == 1
+                assert redis_call(sock, "XRANGE", "st1", "-", "+") == [
+                    ["1-1", ["f", "v"]]
+                ]
                 assert redis_call(sock, "GET", "s1") == "str"
-            print("typed HASH/LIST/ZSET SAVE→restart OK")
+            print("typed HASH/LIST/ZSET/SET/STREAM SAVE→restart OK")
         finally:
             stop_kill(proc2)
             print(log2.read_text(errors="replace")[-500:])

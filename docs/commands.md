@@ -59,7 +59,7 @@ Last audited: 2026-09-23 (CST) for P3.16–P3.18 + SET opts + APPEND/RENAME/UNLI
 | `SHADOW` | 1–3 | bulk / `+OK` | A10: `SHADOW` stats; `SHADOW policy <name>`; `SHADOW sample-pct <n>`; `SHADOW reset\|diverge` |
 | `HOTCOLD` | 1 / 3 | bulk / `+OK` | A9: status; `HOTCOLD soft-cap-pct\|soft-cap-min\|promote-on-get <v>` |
 | `PLUGIN` | 1 / 2 | bulk / `+OK` | **Denied** when `AURA_REDIS_DENY_PLUGIN=1` |
-| `TYPE` | 2 | bulk | `string`/`hash`/`list`/`zset`/`none` (P3.16) |
+| `TYPE` | 2 | simple string | `string`/`hash`/`list`/`zset`/`set`/`stream`/`none` (P3.16) |
 | `HSET` | ≥4 even | integer | new fields count; multi field/value (P3.16a) |
 | `HGET` | 3 | bulk/null | |
 | `HMGET` | ≥3 | array | |
@@ -82,6 +82,17 @@ Last audited: 2026-09-23 (CST) for P3.16–P3.18 + SET opts + APPEND/RENAME/UNLI
 | `ZCARD` | 2 | integer | |
 | `ZRANGE` | 4–5 | array | optional WITHSCORES |
 | `ZRANGEBYSCORE` | ≥4 | array | min/max, -inf/+inf, `(score` exclusive bounds; WITHSCORES; LIMIT; match-cap 256 |
+| `ZPOPMIN` / `ZPOPMAX` | 2–3 | flat array | `[member, score, …]`; optional count (0 pops nothing, ≤0 → out of range); pops the key away when the last member goes |
+| `SADD` | ≥3 | integer added | new members count; duplicates are no-ops |
+| `SREM` | ≥3 | integer | removed members count |
+| `SMEMBERS` | 2 | array | members in insertion order |
+| `SISMEMBER` | 3 | 0/1 | |
+| `SCARD` | 2 | integer | |
+| `SPOP` | 2–3 | bulk/null | pops one member (insertion order) or the named one; propagates as `SREM` so replicas stay in step |
+| `XADD` | ≥5 odd | bulk id | `<id>` or `*`; `NOMKSTREAM` accepted; `MAXLEN`/`MINID` accepted and ignored (streams are unbounded here) |
+| `XLEN` | 2 | integer | |
+| `XRANGE` | 4–6 | array | `[[id, [field, value…]], …]`; optional `COUNT n` |
+| `XREAD` | ≥5 | array | `STREAMS key… id…`; `COUNT` honoured; `$` reads nothing yet; `BLOCK` is not supported |
 | `MULTI` | 1 | +OK | P3.17a; subsequent cmds → +QUEUED |
 | `EXEC` | 1 | array / null array | replies; `*-1` if WATCH key dirty; error if no MULTI |
 | `DISCARD` | 1 | +OK | clear queue + watches |
@@ -101,7 +112,8 @@ Protocol parse failure → `-ERR Protocol error` and connection close.
 
 ### RESP parser limits (P0.1)
 
-- Commands must be RESP arrays of bulk strings (`*…` + `$…`); inline / non-`*` rejected.
+- Commands are RESP arrays of bulk strings (`*…` + `$…`).
+- Inline commands are also accepted, as Redis does: `PING\r\n` → `+PONG`. Words are split on whitespace, `"…"`/`'…'` quote a word, and `\` escapes the next byte. A blank inline line draws no reply; an unbalanced quote is a protocol error; an inline line over 64 KiB is a protocol error.
 - Null bulk argv (`$-1`) → protocol error (not a crash).
 - Array length `> 64` (`AR_MAX_ARGV`) → protocol error.
 - Single bulk length `> 16 MiB` → protocol error; read buffer also capped at 16 MiB.

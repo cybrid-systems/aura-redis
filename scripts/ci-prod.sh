@@ -34,6 +34,7 @@ run P0.7 tests/test_prod_soak.py
 run P3.16a tests/test_prod_hash.py
 run P3.16b tests/test_prod_list.py
 run P3.16c tests/test_prod_zset.py
+run P3.16-set-stream tests/test_prod_set_stream.py
 run P3.16-edge tests/test_prod_types_edge.py
 run P3.17a tests/test_prod_multi.py
 run P3.17b tests/test_prod_pubsub.py

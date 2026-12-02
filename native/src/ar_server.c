@@ -212,6 +212,20 @@ static int reply_bulk(ArConn* c, const char* data, size_t n) {
 static int reply_ok(ArConn* c) { return wbuf_append(c, "+OK\r\n", 5); }
 static int reply_pong(ArConn* c) { return wbuf_append(c, "+PONG\r\n", 7); }
 
+/* RESP simple string (+foo\r\n). Redis uses this for TYPE; a bulk string
+ * there is a wire-level difference some clients notice. */
+static int reply_simple(ArConn* c, const char* data, size_t n) {
+  if (wbuf_reserve(c, n + 3) < 0)
+    return -1;
+  c->wbuf[c->wlen++] = '+';
+  if (n)
+    memcpy(c->wbuf + c->wlen, data, n);
+  c->wlen += n;
+  c->wbuf[c->wlen++] = '\r';
+  c->wbuf[c->wlen++] = '\n';
+  return 0;
+}
+
 
 static int parse_double(const char* p, size_t n, double* out) {
   if (!p || n == 0 || n >= 64)
@@ -423,6 +437,21 @@ static int repl_sync_zset(ArConn* c, ArEntry* e, uint64_t now) {
 }
 
 /* P2.14+/T2.13 — full sync string + HASH/LIST/ZSET (+ TTL). */
+static int repl_sync_set(ArConn* c, ArEntry* e, uint64_t now) {
+  ArSet* s = (ArSet*)e->obj;
+  if (!s || s->nmembers == 0)
+    return 0;
+  int argc = 2 + (int)s->nmembers;
+  if (resp_append_array_hdr(c, argc) < 0 || resp_append_bulk(c, "SADD", 4) < 0 ||
+      resp_append_bulk(c, e->key, e->klen) < 0)
+    return -1;
+  for (ArSetMember* m = s->head; m; m = m->onext) {
+    if (resp_append_bulk(c, m->val, m->vlen) < 0)
+      return -1;
+  }
+  return repl_emit_expire(c, e, now);
+}
+
 static int repl_fullsync(ArCore* core, ArConn* c) {
   if (!core || !c)
     return -1;
@@ -449,6 +478,9 @@ static int repl_fullsync(ArCore* core, ArConn* c) {
             break;
           case AR_TYPE_ZSET:
             rc = repl_sync_zset(c, e, now);
+            break;
+          case AR_TYPE_SET:
+            rc = repl_sync_set(c, e, now);
             break;
           default:
             break;
@@ -551,6 +583,9 @@ static int cmd_is_write(const char* cmd, size_t clen) {
          cmd_eq(cmd, clen, "lpop") || cmd_eq(cmd, clen, "rpop") ||
          cmd_eq(cmd, clen, "lrem") || cmd_eq(cmd, clen, "ltrim") ||
          cmd_eq(cmd, clen, "zadd") || cmd_eq(cmd, clen, "zrem") ||
+         cmd_eq(cmd, clen, "zpopmin") || cmd_eq(cmd, clen, "zpopmax") ||
+         cmd_eq(cmd, clen, "sadd") || cmd_eq(cmd, clen, "srem") ||
+         cmd_eq(cmd, clen, "spop") || cmd_eq(cmd, clen, "xadd") ||
          cmd_eq(cmd, clen, "publish");
 }
 
@@ -2288,10 +2323,12 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
         "keys_hash:%llu\n"
         "keys_list:%llu\n"
         "keys_zset:%llu\n"
+        "keys_set:%llu\n"
         "mem_string:%llu\n"
         "mem_hash:%llu\n"
         "mem_list:%llu\n"
         "mem_zset:%llu\n"
+        "mem_set:%llu\n"
         "bigkey_bytes:%llu\n"
         "bigkey_type:%s\n"
         "hot_soft_cap_pct:%d\n"
@@ -2367,10 +2404,12 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
         (unsigned long long)ar_core_type_keys(core, 1),
         (unsigned long long)ar_core_type_keys(core, 2),
         (unsigned long long)ar_core_type_keys(core, 3),
+        (unsigned long long)ar_core_type_keys(core, 4),
         (unsigned long long)ar_core_type_bytes(core, 0),
         (unsigned long long)ar_core_type_bytes(core, 1),
         (unsigned long long)ar_core_type_bytes(core, 2),
         (unsigned long long)ar_core_type_bytes(core, 3),
+        (unsigned long long)ar_core_type_bytes(core, 4),
         (unsigned long long)ar_core_bigkey_bytes(core),
         ar_core_bigkey_type_name(core),
         ar_core_hot_soft_cap_pct(core),
@@ -2726,6 +2765,68 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
           c, "WRONGTYPE Operation against a key holding the wrong kind of value");
     return reply_int(c, n);
   }
+  if (cmd_eq(cmd, clen, "zpopmin") || cmd_eq(cmd, clen, "zpopmax")) {
+    int from_min = cmd_eq(cmd, clen, "zpopmin");
+    if (argc < 2 || argc > 3)
+      return reply_err(c, "ERR wrong number of arguments for 'zpopmin'");
+    int count = 1;
+    if (argc == 3) {
+      char nbuf[32];
+      if (argv[2].len == 0 || argv[2].len >= sizeof(nbuf))
+        return reply_err(c, "ERR value is out of range, must be positive");
+      memcpy(nbuf, argv[2].p, argv[2].len);
+      nbuf[argv[2].len] = '\0';
+      char* end = NULL;
+      long long v = strtoll(nbuf, &end, 10);
+      if (end == nbuf || *end != '\0' || v < 0)
+        return reply_err(c, "ERR value is out of range, must be positive");
+      if (v == 0) {
+        /* Redis 7+: a count of 0 pops nothing and replies with an empty array. */
+        return wbuf_append(c, "*0\r\n", 4);
+      }
+      if (v > 1024)
+        v = 1024;
+      count = (int)v;
+    }
+    int wt = 0;
+    char** vals = NULL;
+    size_t* lens = NULL;
+    double* scores = NULL;
+    int popped = ar_zset_zpop(core, argv[1].p, argv[1].len, count, from_min,
+                               &vals, &lens, &scores, &wt);
+    if (wt || popped < 0) {
+      free(vals);
+      free(lens);
+      free(scores);
+      return reply_err(
+          c, "WRONGTYPE Operation against a key holding the wrong kind of value");
+    }
+    /* Redis replies with a flat [member, score, member, score, ...] array. */
+    char hdr[32];
+    int hn = snprintf(hdr, sizeof(hdr), "*%d\r\n", popped * 2);
+    int rc = 0;
+    if (hn < 0 || wbuf_append(c, hdr, (size_t)hn) < 0) {
+      rc = -1;
+    } else {
+      for (int i = 0; i < popped; ++i) {
+        char sbuf[64];
+        int sn = snprintf(sbuf, sizeof(sbuf), "%.17g", scores[i]);
+        if (reply_bulk(c, vals[i], lens[i]) < 0 ||
+            sn < 0 || reply_bulk(c, sbuf, (size_t)sn) < 0) {
+          rc = -1;
+          break;
+        }
+      }
+    }
+    for (int i = 0; i < popped; ++i)
+      free(vals[i]);
+    free(vals);
+    free(lens);
+    free(scores);
+    if (rc == 0 && popped > 0)
+      repl_propagate(core, argv, argc);
+    return rc;
+  }
   if (cmd_eq(cmd, clen, "zrange")) {
     if (argc < 4 || argc > 5)
       return reply_err(c, "ERR wrong number of arguments for 'zrange'");
@@ -3065,9 +3166,9 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
     int tier = 0;
     ArEntry* e = ar_find_entry_ex(core, argv[1].p, argv[1].len, &b, &tier);
     if (!e)
-      return reply_bulk(c, "none", 4);
+      return reply_simple(c, "none", 4);
     const char* tn = ar_type_name(e->type);
-    return reply_bulk(c, tn, strlen(tn));
+    return reply_simple(c, tn, strlen(tn));
   }
   if (cmd_eq(cmd, clen, "hset")) {
     if (argc < 4 || ((argc - 2) % 2) != 0)
@@ -3194,6 +3295,431 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
     if (rem > 0)
       repl_propagate(core, argv, argc);
     return reply_int(c, rem);
+  }
+
+  /* ---- SET type (SADD / SREM / SMEMBERS / SISMEMBER / SCARD / SPOP) ---- */
+  if (cmd_eq(cmd, clen, "sadd")) {
+    if (argc < 3)
+      return reply_err(c, "ERR wrong number of arguments for 'sadd'");
+    int nm = argc - 2;
+    if (nm > 64)
+      return reply_err(c, "ERR too many members");
+    const char* vals[64];
+    size_t vlens[64];
+    for (int i = 0; i < nm; ++i) {
+      vals[i] = argv[2 + i].p;
+      vlens[i] = argv[2 + i].len;
+    }
+    int wt = 0;
+    int added = ar_set_sadd(core, argv[1].p, argv[1].len, nm, vals, vlens, &wt);
+    if (wt)
+      return reply_err(c, "WRONGTYPE Operation against a key holding the wrong kind of value");
+    if (added < 0)
+      return reply_err(c, "ERR sadd failed");
+    if (added > 0)
+      repl_propagate(core, argv, argc);
+    return reply_int(c, added);
+  }
+  if (cmd_eq(cmd, clen, "srem")) {
+    if (argc < 3)
+      return reply_err(c, "ERR wrong number of arguments for 'srem'");
+    int nm = argc - 2;
+    if (nm > 64)
+      return reply_err(c, "ERR too many members");
+    const char* vals[64];
+    size_t vlens[64];
+    for (int i = 0; i < nm; ++i) {
+      vals[i] = argv[2 + i].p;
+      vlens[i] = argv[2 + i].len;
+    }
+    int wt = 0;
+    int rem = ar_set_srem(core, argv[1].p, argv[1].len, nm, vals, vlens, &wt);
+    if (wt || rem < 0)
+      return reply_err(c, "WRONGTYPE Operation against a key holding the wrong kind of value");
+    if (rem > 0)
+      repl_propagate(core, argv, argc);
+    return reply_int(c, rem);
+  }
+  if (cmd_eq(cmd, clen, "sismember")) {
+    if (argc != 3)
+      return reply_err(c, "ERR wrong number of arguments for 'sismember'");
+    int wt = 0;
+    int hit = ar_set_sismember(core, argv[1].p, argv[1].len, argv[2].p,
+                               argv[2].len, &wt);
+    if (wt || hit < 0)
+      return reply_err(c, "WRONGTYPE Operation against a key holding the wrong kind of value");
+    return reply_int(c, hit);
+  }
+  if (cmd_eq(cmd, clen, "scard")) {
+    if (argc != 2)
+      return reply_err(c, "ERR wrong number of arguments for 'scard'");
+    int wt = 0;
+    int64_t n = ar_set_scard(core, argv[1].p, argv[1].len, &wt);
+    if (wt || n < 0)
+      return reply_err(c, "WRONGTYPE Operation against a key holding the wrong kind of value");
+    return reply_int(c, n);
+  }
+  if (cmd_eq(cmd, clen, "smembers")) {
+    if (argc != 2)
+      return reply_err(c, "ERR wrong number of arguments for 'smembers'");
+    int wt = 0;
+    char** vals = NULL;
+    size_t* vlens = NULL;
+    int n = 0;
+    int got = ar_set_smembers(core, argv[1].p, argv[1].len, &vals, &vlens, &n, &wt);
+    if (wt || got < 0) {
+      free(vals);
+      free(vlens);
+      return reply_err(c, "WRONGTYPE Operation against a key holding the wrong kind of value");
+    }
+    char hdr[32];
+    int hn = snprintf(hdr, sizeof(hdr), "*%d\r\n", n);
+    int rc = 0;
+    if (hn < 0 || wbuf_append(c, hdr, (size_t)hn) < 0) {
+      rc = -1;
+    } else {
+      for (int i = 0; i < n; ++i) {
+        if (reply_bulk(c, vals[i], vlens[i]) < 0) {
+          rc = -1;
+          break;
+        }
+      }
+    }
+    for (int i = 0; i < n; ++i)
+      free(vals[i]);
+    free(vals);
+    free(vlens);
+    return rc;
+  }
+  if (cmd_eq(cmd, clen, "spop")) {
+    if (argc < 2 || argc > 3)
+      return reply_err(c, "ERR wrong number of arguments for 'spop'");
+    int wt = 0;
+    char* out = NULL;
+    size_t outlen = 0;
+    int got;
+    if (argc == 3)
+      got = ar_set_spop(core, argv[1].p, argv[1].len, argv[2].p, argv[2].len,
+                        &out, &outlen, &wt);
+    else
+      got = ar_set_spop(core, argv[1].p, argv[1].len, NULL, 0, &out, &outlen,
+                        &wt);
+    if (wt || got < 0) {
+      free(out);
+      return reply_err(c, "WRONGTYPE Operation against a key holding the wrong kind of value");
+    }
+    if (got == 0) {
+      free(out);
+      return reply_null_bulk(c);
+    }
+    /* Propagate as SREM: the popped member is specific, while a bare SPOP on
+     * the replica would pop a different one. */
+    {
+      Arg sargv[3];
+      sargv[0].p = "SREM";
+      sargv[0].len = 4;
+      sargv[1] = argv[1];
+      sargv[2].p = out;
+      sargv[2].len = outlen;
+      repl_propagate(core, sargv, 3);
+    }
+    int rc = reply_bulk(c, out, outlen);
+    free(out);
+    return rc;
+  }
+  /* ---- STREAM type (XADD / XLEN / XRANGE / XREAD) ---- */
+  if (cmd_eq(cmd, clen, "xadd")) {
+    /* XADD key [NOMKSTREAM] [MAXLEN|MINID ...] <id> field value [field value ...]
+     * Only the id and the field/value list are honoured; trimming options are
+     * accepted and ignored (the stream is unbounded in this build). */
+    int i = 2;
+    int nomkstream = 0;
+    while (i < argc) {
+      if (cmd_eq(argv[i].p, argv[i].len, "nomkstream")) {
+        nomkstream = 1;
+        i++;
+        continue;
+      }
+      if (cmd_eq(argv[i].p, argv[i].len, "maxlen") ||
+          cmd_eq(argv[i].p, argv[i].len, "minid")) {
+        i += 2;
+        if (i < argc && argv[i].len && (argv[i].p[0] == '~' || argv[i].p[0] == '='))
+          i++;
+        continue;
+      }
+      if (cmd_eq(argv[i].p, argv[i].len, "limit"))
+        break;
+      break;
+    }
+    if (i >= argc)
+      return reply_err(c, "ERR wrong number of arguments for 'xadd' command");
+    int auto_id = 0;
+    uint64_t id_ms = 0, id_seq = 0;
+    if (argv[i].len == 1 && argv[i].p[0] == '*') {
+      auto_id = 1;
+    } else if (ar_stream_parse_id(argv[i].p, argv[i].len, &id_ms, &id_seq) != 0) {
+      return reply_err(c, "ERR Invalid stream ID specified as stream command argument");
+    }
+    i++;
+    int nfields = argc - i;
+    if (nfields <= 0 || (nfields % 2) != 0)
+      return reply_err(c, "ERR wrong number of arguments for 'xadd' command");
+    int np = nfields / 2;
+    if (np > 64)
+      return reply_err(c, "ERR too many fields");
+    const char* names[64];
+    size_t nlens[64];
+    const char* vals[64];
+    size_t vlens[64];
+    for (int k = 0; k < np; ++k) {
+      names[k] = argv[i + 2 * k].p;
+      nlens[k] = argv[i + 2 * k].len;
+      vals[k] = argv[i + 2 * k + 1].p;
+      vlens[k] = argv[i + 2 * k + 1].len;
+    }
+    int wt = 0;
+    char idbuf[64];
+    int r = ar_stream_xadd(core, argv[1].p, argv[1].len, auto_id, id_ms, id_seq,
+                           np, names, nlens, vals, vlens, idbuf, sizeof(idbuf),
+                           &wt);
+    if (wt)
+      return reply_err(c, "WRONGTYPE Operation against a key holding the wrong kind of value");
+    if (r == -2)
+      return reply_err(c, "ERR The ID specified in XADD is equal or smaller than the target stream top item");
+    if (r < 0) {
+      if (nomkstream)
+        return reply_null_bulk(c);
+      return reply_err(c, "ERR xadd failed");
+    }
+    repl_propagate(core, argv, argc);
+    return reply_bulk(c, idbuf, strlen(idbuf));
+  }
+  if (cmd_eq(cmd, clen, "xlen")) {
+    if (argc != 2)
+      return reply_err(c, "ERR wrong number of arguments for 'xlen'");
+    int wt = 0;
+    int64_t n = ar_stream_xlen(core, argv[1].p, argv[1].len, &wt);
+    if (wt || n < 0)
+      return reply_err(c, "WRONGTYPE Operation against a key holding the wrong kind of value");
+    return reply_int(c, n);
+  }
+  if (cmd_eq(cmd, clen, "xrange")) {
+    /* XRANGE key start end [COUNT n] */
+    if (argc < 4 || argc > 6)
+      return reply_err(c, "ERR wrong number of arguments for 'xrange'");
+    uint64_t from_ms = 0, from_seq = 0, to_ms = 0, to_seq = 0;
+    if (argv[2].len == 1 && argv[2].p[0] == '-') {
+      from_ms = 0;
+      from_seq = 0;
+    } else if (ar_stream_parse_id(argv[2].p, argv[2].len, &from_ms, &from_seq) != 0) {
+      return reply_err(c, "ERR Invalid stream ID specified as stream command argument");
+    }
+    if (argv[3].len == 1 && argv[3].p[0] == '+') {
+      to_ms = UINT64_MAX;
+      to_seq = UINT64_MAX;
+    } else if (ar_stream_parse_id(argv[3].p, argv[3].len, &to_ms, &to_seq) != 0) {
+      return reply_err(c, "ERR Invalid stream ID specified as stream command argument");
+    }
+    int64_t count = -1;
+    if (argc == 6) {
+      if (!cmd_eq(argv[4].p, argv[4].len, "count"))
+        return reply_err(c, "ERR syntax error");
+      char nbuf[32];
+      if (argv[5].len == 0 || argv[5].len >= sizeof(nbuf))
+        return reply_err(c, "ERR value is not an integer or out of range");
+      memcpy(nbuf, argv[5].p, argv[5].len);
+      nbuf[argv[5].len] = '\0';
+      char* end = NULL;
+      long long v = strtoll(nbuf, &end, 10);
+      if (end == nbuf || *end != '\0' || v < 0)
+        return reply_err(c, "ERR value is not an integer or out of range");
+      count = v;
+    }
+    int wt = 0;
+    ArStreamEntry** ents = NULL;
+    int n = ar_stream_xrange(core, argv[1].p, argv[1].len, from_ms, from_seq,
+                              to_ms, to_seq, count, &ents, &wt);
+    if (wt || n < 0) {
+      free(ents);
+      return reply_err(c, "WRONGTYPE Operation against a key holding the wrong kind of value");
+    }
+    char hdr[32];
+    int hn = snprintf(hdr, sizeof(hdr), "*%d\r\n", n);
+    int rc = 0;
+    if (hn < 0 || wbuf_append(c, hdr, (size_t)hn) < 0) {
+      rc = -1;
+    } else {
+      for (int k = 0; k < n; ++k) {
+        ArStreamEntry* ent = ents[k];
+        char idbuf[64];
+        int idn = ar_stream_format_id(ent->ms, ent->seq, idbuf, sizeof(idbuf));
+        char ehdr[32];
+        int ehn = snprintf(ehdr, sizeof(ehdr), "*2\r\n");
+        if (idn < 0 || ehn < 0 || wbuf_append(c, ehdr, (size_t)ehn) < 0 ||
+            reply_bulk(c, idbuf, (size_t)idn) < 0) {
+          rc = -1;
+          break;
+        }
+        char fhdr[32];
+        int fhn = snprintf(fhdr, sizeof(fhdr), "*%d\r\n", (int)ent->nfields * 2);
+        if (fhn < 0 || wbuf_append(c, fhdr, (size_t)fhn) < 0) {
+          rc = -1;
+          break;
+        }
+        for (ArStreamField* f = ent->fields; f; f = f->next) {
+          if (reply_bulk(c, f->name, f->nlen) < 0 ||
+              reply_bulk(c, f->val, f->vlen) < 0) {
+            rc = -1;
+            break;
+          }
+        }
+        if (rc < 0)
+          break;
+      }
+    }
+    free(ents);
+    return rc;
+  }
+  if (cmd_eq(cmd, clen, "xread")) {
+    /* XREAD [COUNT n] STREAMS key... id...
+     * Only the STREAMS form is honoured; BLOCK is not supported and the
+     * reply is never empty for a stream that has entries after the id. */
+    int i = 1;
+    int64_t count = -1;
+    while (i < argc && !cmd_eq(argv[i].p, argv[i].len, "streams")) {
+      if (cmd_eq(argv[i].p, argv[i].len, "count")) {
+        i++;
+        if (i >= argc)
+          return reply_err(c, "ERR syntax error");
+        char nbuf[32];
+        if (argv[i].len == 0 || argv[i].len >= sizeof(nbuf))
+          return reply_err(c, "ERR value is not an integer or out of range");
+        memcpy(nbuf, argv[i].p, argv[i].len);
+        nbuf[argv[i].len] = '\0';
+        char* end = NULL;
+        long long v = strtoll(nbuf, &end, 10);
+        if (end == nbuf || *end != '\0' || v < 0)
+          return reply_err(c, "ERR value is not an integer or out of range");
+        count = v;
+        i++;
+        continue;
+      }
+      if (cmd_eq(argv[i].p, argv[i].len, "block")) {
+        i += 2;
+        continue;
+      }
+      return reply_err(c, "ERR syntax error");
+    }
+    if (i >= argc || !cmd_eq(argv[i].p, argv[i].len, "streams"))
+      return reply_err(c, "ERR syntax error");
+    i++;
+    int nkeys = argc - i;
+    if (nkeys <= 0 || (nkeys % 2) != 0)
+      return reply_err(c, "ERR Unbalanced XREAD list of streams: for each stream key an ID or '$' must be specified.");
+    int nk = nkeys / 2;
+    if (nk > 16)
+      return reply_err(c, "ERR too many streams");
+    /* Build the reply incrementally: one [key, entries] pair per stream
+     * that has entries after its id. */
+    char* body = NULL;
+    size_t blen = 0, bcap = 0;
+    int nstreams = 0;
+    for (int k = 0; k < nk; ++k) {
+      const char* key = argv[i + k].p;
+      size_t klen = argv[i + k].len;
+      const char* idp = argv[i + nk + k].p;
+      size_t idlen = argv[i + nk + k].len;
+      uint64_t from_ms = 0, from_seq = 0;
+      if (idlen == 1 && idp[0] == '$') {
+        /* '$' means "only entries added after this call" — nothing yet. */
+        continue;
+      }
+      if (ar_stream_parse_id(idp, idlen, &from_ms, &from_seq) != 0) {
+        free(body);
+        return reply_err(c, "ERR Invalid stream ID specified as stream command argument");
+      }
+      int wt = 0;
+      ArStreamEntry** ents = NULL;
+      int n = ar_stream_xrange(core, key, klen, from_ms, from_seq, UINT64_MAX,
+                               UINT64_MAX, count, &ents, &wt);
+      if (wt) {
+        free(ents);
+        free(body);
+        return reply_err(c, "WRONGTYPE Operation against a key holding the wrong kind of value");
+      }
+      if (n <= 0) {
+        free(ents);
+        continue;
+      }
+      /* [ key, [ [id, [f, v, ...]], ... ] ] */
+      size_t need = 64;
+      for (int e = 0; e < n; ++e)
+        need += 64 + ents[e]->nfields * 64;
+      if (blen + need > bcap) {
+        size_t nc = bcap ? bcap : 512;
+        while (nc < blen + need)
+          nc *= 2;
+        char* nb = (char*)realloc(body, nc);
+        if (!nb) {
+          free(ents);
+          free(body);
+          return reply_err(c, "ERR out of memory");
+        }
+        body = nb;
+        bcap = nc;
+      }
+      int hn = snprintf(body + blen, bcap - blen, "*2\r\n");
+      blen += (size_t)hn;
+      hn = snprintf(body + blen, bcap - blen, "$%zu\r\n", klen);
+      blen += (size_t)hn;
+      memcpy(body + blen, key, klen);
+      blen += klen;
+      body[blen++] = '\r';
+      body[blen++] = '\n';
+      hn = snprintf(body + blen, bcap - blen, "*%d\r\n", n);
+      blen += (size_t)hn;
+      for (int e = 0; e < n; ++e) {
+        ArStreamEntry* ent = ents[e];
+        char idbuf[64];
+        int idn = ar_stream_format_id(ent->ms, ent->seq, idbuf, sizeof(idbuf));
+        hn = snprintf(body + blen, bcap - blen, "*2\r\n$%d\r\n", idn);
+        blen += (size_t)hn;
+        memcpy(body + blen, idbuf, (size_t)idn);
+        blen += (size_t)idn;
+        body[blen++] = '\r';
+        body[blen++] = '\n';
+        hn = snprintf(body + blen, bcap - blen, "*%d\r\n",
+                      (int)ent->nfields * 2);
+        blen += (size_t)hn;
+        for (ArStreamField* f = ent->fields; f; f = f->next) {
+          hn = snprintf(body + blen, bcap - blen, "$%zu\r\n", f->nlen);
+          blen += (size_t)hn;
+          memcpy(body + blen, f->name, f->nlen);
+          blen += f->nlen;
+          body[blen++] = '\r';
+          body[blen++] = '\n';
+          hn = snprintf(body + blen, bcap - blen, "$%zu\r\n", f->vlen);
+          blen += (size_t)hn;
+          memcpy(body + blen, f->val, f->vlen);
+          blen += f->vlen;
+          body[blen++] = '\r';
+          body[blen++] = '\n';
+        }
+      }
+      nstreams++;
+      free(ents);
+    }
+    if (nstreams == 0) {
+      free(body);
+      return wbuf_append(c, "*0\r\n", 4);
+    }
+    char hdr[32];
+    int hn = snprintf(hdr, sizeof(hdr), "*%d\r\n", nstreams);
+    int rc = wbuf_append(c, hdr, (size_t)hn);
+    if (rc == 0 && blen)
+      rc = wbuf_append(c, body, blen);
+    free(body);
+    return rc;
   }
   if (cmd_eq(cmd, clen, "hexists")) {
     if (argc != 3)

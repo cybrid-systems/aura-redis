@@ -60,7 +60,7 @@ void ar_type_stats_note_bigkey(ArCore* core, uint8_t type, size_t payload) {
 }
 
 void ar_type_stats_bytes_delta(ArCore* core, uint8_t type, int64_t delta) {
-  if (!core || type > AR_TYPE_ZSET)
+  if (!core || type >= AR_TYPE_COUNT)
     return;
   if (delta >= 0)
     core->type_bytes[type] += (uint64_t)delta;
@@ -74,7 +74,7 @@ void ar_type_stats_bytes_delta(ArCore* core, uint8_t type, int64_t delta) {
 }
 
 void ar_type_stats_add_key(ArCore* core, uint8_t type, size_t bytes) {
-  if (!core || type > AR_TYPE_ZSET)
+  if (!core || type >= AR_TYPE_COUNT)
     return;
   core->type_nkeys[type]++;
   core->type_bytes[type] += bytes;
@@ -83,7 +83,7 @@ void ar_type_stats_add_key(ArCore* core, uint8_t type, size_t bytes) {
 }
 
 void ar_type_stats_sub_key(ArCore* core, uint8_t type, size_t bytes) {
-  if (!core || type > AR_TYPE_ZSET)
+  if (!core || type >= AR_TYPE_COUNT)
     return;
   if (core->type_nkeys[type])
     core->type_nkeys[type]--;
@@ -119,6 +119,10 @@ const char* ar_type_name(uint8_t t) {
       return "list";
     case AR_TYPE_ZSET:
       return "zset";
+    case AR_TYPE_SET:
+      return "set";
+    case AR_TYPE_STREAM:
+      return "stream";
     default:
       return "unknown";
   }
@@ -153,6 +157,47 @@ static size_t zset_obj_bytes(const ArZSet* z) {
   return n;
 }
 
+static size_t set_obj_bytes(const ArSet* s) {
+  if (!s)
+    return 0;
+  size_t n = sizeof(ArSet) + s->nbuckets * sizeof(ArSetMember*);
+  for (ArSetMember* m = s->head; m; m = m->onext)
+    n += sizeof(ArSetMember) + m->vlen;
+  return n;
+}
+
+static size_t stream_obj_bytes(const ArStream* st) {
+  if (!st)
+    return 0;
+  size_t n = sizeof(ArStream);
+  for (ArStreamEntry* e = st->head; e; e = e->next) {
+    n += sizeof(ArStreamEntry);
+    for (ArStreamField* f = e->fields; f; f = f->next)
+      n += sizeof(ArStreamField) + f->nlen + f->vlen;
+  }
+  return n;
+}
+
+static void free_stream(ArStream* st) {
+  if (!st)
+    return;
+  ArStreamEntry* e = st->head;
+  while (e) {
+    ArStreamEntry* n = e->next;
+    ArStreamField* f = e->fields;
+    while (f) {
+      ArStreamField* fn = f->next;
+      free(f->name);
+      free(f->val);
+      free(f);
+      f = fn;
+    }
+    free(e);
+    e = n;
+  }
+  free(st);
+}
+
 size_t ar_entry_payload_bytes(const ArEntry* e) {
   if (!e)
     return 0;
@@ -165,6 +210,10 @@ size_t ar_entry_payload_bytes(const ArEntry* e) {
       return list_obj_bytes((const ArList*)e->obj);
     case AR_TYPE_ZSET:
       return zset_obj_bytes((const ArZSet*)e->obj);
+    case AR_TYPE_SET:
+      return set_obj_bytes((const ArSet*)e->obj);
+    case AR_TYPE_STREAM:
+      return stream_obj_bytes((const ArStream*)e->obj);
     default:
       return 0;
   }
@@ -213,6 +262,20 @@ static void free_zset(ArZSet* z) {
   free(z);
 }
 
+static void free_set(ArSet* s) {
+  if (!s)
+    return;
+  ArSetMember* m = s->head;
+  while (m) {
+    ArSetMember* n = m->onext;
+    free(m->val);
+    free(m);
+    m = n;
+  }
+  free(s->buckets);
+  free(s);
+}
+
 void ar_entry_free_obj(ArEntry* e) {
   if (!e)
     return;
@@ -225,6 +288,12 @@ void ar_entry_free_obj(ArEntry* e) {
       break;
     case AR_TYPE_ZSET:
       free_zset((ArZSet*)e->obj);
+      break;
+    case AR_TYPE_SET:
+      free_set((ArSet*)e->obj);
+      break;
+    case AR_TYPE_STREAM:
+      free_stream((ArStream*)e->obj);
       break;
     default:
       break;
@@ -338,6 +407,30 @@ ArEntry* ar_entry_get_or_create(ArCore* core, const char* key, size_t klen,
       return NULL;
     }
     ne->obj = z;
+  } else if (type == AR_TYPE_SET) {
+    ArSet* s = (ArSet*)calloc(1, sizeof(ArSet));
+    if (!s) {
+      ar_entry_release_key(ne);
+      free(ne);
+      return NULL;
+    }
+    s->nbuckets = 16;
+    s->buckets = (ArSetMember**)calloc(s->nbuckets, sizeof(ArSetMember*));
+    if (!s->buckets) {
+      free(s);
+      ar_entry_release_key(ne);
+      free(ne);
+      return NULL;
+    }
+    ne->obj = s;
+  } else if (type == AR_TYPE_STREAM) {
+    ArStream* st = (ArStream*)calloc(1, sizeof(ArStream));
+    if (!st) {
+      ar_entry_release_key(ne);
+      free(ne);
+      return NULL;
+    }
+    ne->obj = st;
   }
   b = ne->hash & (core->nbuckets - 1);
   ne->next = core->buckets[b];
@@ -1464,4 +1557,541 @@ int64_t ar_zcard(ArCore* core, const char* key, int* wrongtype) {
   if (wrongtype)
     *wrongtype = wt;
   return wt ? -1 : n;
+}
+
+/* ---- SET type (unordered, unique members) ---- */
+
+static ArSetMember* set_find(ArSet* s, const char* val, size_t vlen) {
+  size_t b = ar_fnv_hash(val, vlen) & (s->nbuckets - 1);
+  for (ArSetMember* m = s->buckets[b]; m; m = m->next) {
+    if (m->vlen == vlen && memcmp(m->val, val, vlen) == 0)
+      return m;
+  }
+  return NULL;
+}
+
+static void set_maybe_rehash(ArSet* s) {
+  if (s->nmembers <= s->nbuckets)
+    return;
+  size_t n2 = s->nbuckets * 2;
+  ArSetMember** nb = (ArSetMember**)calloc(n2, sizeof(ArSetMember*));
+  if (!nb)
+    return;
+  for (size_t i = 0; i < s->nbuckets; ++i) {
+    ArSetMember* m = s->buckets[i];
+    while (m) {
+      ArSetMember* next = m->next;
+      size_t b = m->hash & (n2 - 1);
+      m->next = nb[b];
+      nb[b] = m;
+      m = next;
+    }
+  }
+  free(s->buckets);
+  s->buckets = nb;
+  s->nbuckets = n2;
+}
+
+/* Unlink a member from its bucket chain and the insertion-order chain. */
+static void set_unlink(ArSet* s, ArSetMember* m) {
+  size_t b = m->hash & (s->nbuckets - 1);
+  ArSetMember** pp = &s->buckets[b];
+  while (*pp) {
+    if (*pp == m) {
+      *pp = m->next;
+      break;
+    }
+    pp = &(*pp)->next;
+  }
+  ArSetMember** op = &s->head;
+  ArSetMember** ot = &s->tail;
+  while (*op) {
+    if (*op == m) {
+      *op = m->onext;
+      if (!m->onext)
+        *ot = NULL;
+      break;
+    }
+    op = &(*op)->onext;
+    ot = &(*op)->onext;
+  }
+}
+
+int ar_set_sadd(ArCore* core, const char* key, size_t klen, int n,
+                const char** vals, const size_t* vlens, int* wrongtype) {
+  if (wrongtype)
+    *wrongtype = 0;
+  if (!core || n <= 0)
+    return 0;
+  size_t b = 0;
+  int tier = 0;
+  ArEntry* e =
+      ar_entry_get_or_create(core, key, klen, AR_TYPE_SET, &b, &tier, wrongtype);
+  if (!e)
+    return -1;
+  ArSet* s = (ArSet*)e->obj;
+  size_t old_pay = set_obj_bytes(s);
+  int added = 0;
+  for (int i = 0; i < n; ++i) {
+    if (set_find(s, vals[i], vlens[i]))
+      continue;
+    ArSetMember* m = (ArSetMember*)calloc(1, sizeof(ArSetMember));
+    if (!m)
+      continue;
+    m->val = ar_xmemdup(vals[i], vlens[i]);
+    if (!m->val) {
+      free(m);
+      continue;
+    }
+    m->vlen = vlens[i];
+    m->hash = ar_fnv_hash(vals[i], vlens[i]);
+    size_t bk = m->hash & (s->nbuckets - 1);
+    m->next = s->buckets[bk];
+    s->buckets[bk] = m;
+    /* insertion order tail */
+    m->onext = NULL;
+    if (s->tail)
+      s->tail->onext = m;
+    else
+      s->head = m;
+    s->tail = m;
+    s->nmembers++;
+    added++;
+  }
+  size_t new_pay = set_obj_bytes(s);
+  if (new_pay >= old_pay) {
+    ar_mem_add(core, new_pay - old_pay);
+    ar_type_stats_bytes_delta(core, e->type, (int64_t)(new_pay - old_pay));
+    ar_type_stats_note_bigkey(core, e->type, new_pay);
+  } else {
+    ar_mem_sub(core, old_pay - new_pay);
+    ar_type_stats_bytes_delta(core, e->type, -(int64_t)(old_pay - new_pay));
+  }
+  e->last_access = ++core->clock;
+  ar_maybe_evict_pub(core);
+  ar_watch_touch(core, key, klen);
+  set_maybe_rehash(s);
+  return added;
+}
+
+int ar_set_srem(ArCore* core, const char* key, size_t klen, int n,
+                const char** vals, const size_t* vlens, int* wrongtype) {
+  size_t b = 0;
+  int tier = 0;
+  ArEntry* e =
+      ar_entry_get_typed(core, key, klen, AR_TYPE_SET, &b, &tier, wrongtype);
+  if (!e)
+    return 0;
+  if (wrongtype && *wrongtype)
+    return -1;
+  ArSet* s = (ArSet*)e->obj;
+  size_t old_pay = set_obj_bytes(s);
+  int removed = 0;
+  for (int i = 0; i < n; ++i) {
+    ArSetMember* m = set_find(s, vals[i], vlens[i]);
+    if (!m)
+      continue;
+    set_unlink(s, m);
+    free(m->val);
+    free(m);
+    s->nmembers--;
+    removed++;
+  }
+  size_t new_pay = set_obj_bytes(s);
+  if (old_pay >= new_pay) {
+    ar_mem_sub(core, old_pay - new_pay);
+    ar_type_stats_bytes_delta(core, e->type, -(int64_t)(old_pay - new_pay));
+  }
+  if (s->nmembers == 0)
+    ar_entry_free_ex(core, b, tier, e);
+  else if (removed > 0)
+    ar_watch_touch(core, key, klen);
+  return removed;
+}
+
+int ar_set_sismember(ArCore* core, const char* key, size_t klen,
+                     const char* val, size_t vlen, int* wrongtype) {
+  ArEntry* e =
+      ar_entry_get_typed(core, key, klen, AR_TYPE_SET, NULL, NULL, wrongtype);
+  if (!e)
+    return 0;
+  if (wrongtype && *wrongtype)
+    return -1;
+  return set_find((ArSet*)e->obj, val, vlen) ? 1 : 0;
+}
+
+int64_t ar_set_scard(ArCore* core, const char* key, size_t klen,
+                     int* wrongtype) {
+  ArEntry* e =
+      ar_entry_get_typed(core, key, klen, AR_TYPE_SET, NULL, NULL, wrongtype);
+  if (!e)
+    return 0;
+  if (wrongtype && *wrongtype)
+    return -1;
+  return (int64_t)((ArSet*)e->obj)->nmembers;
+}
+
+/* Copy the members into *out (caller frees each string and the array). */
+int ar_set_smembers(ArCore* core, const char* key, size_t klen,
+                    char*** out, size_t** outlens, int* count,
+                    int* wrongtype) {
+  if (out)
+    *out = NULL;
+  if (outlens)
+    *outlens = NULL;
+  if (count)
+    *count = 0;
+  ArEntry* e =
+      ar_entry_get_typed(core, key, klen, AR_TYPE_SET, NULL, NULL, wrongtype);
+  if (!e)
+    return 0;
+  if (wrongtype && *wrongtype)
+    return -1;
+  ArSet* s = (ArSet*)e->obj;
+  if (s->nmembers == 0)
+    return 0;
+  char** vals = (char**)calloc(s->nmembers, sizeof(char*));
+  size_t* lens = (size_t*)calloc(s->nmembers, sizeof(size_t));
+  if (!vals || !lens) {
+    free(vals);
+    free(lens);
+    return -1;
+  }
+  int k = 0;
+  for (ArSetMember* m = s->head; m && k < (int)s->nmembers; m = m->onext) {
+    vals[k] = ar_xmemdup(m->val, m->vlen);
+    if (!vals[k])
+      break;
+    lens[k] = m->vlen;
+    k++;
+  }
+  if (out)
+    *out = vals;
+  else {
+    for (int i = 0; i < k; ++i)
+      free(vals[i]);
+    free(vals);
+  }
+  if (outlens)
+    *outlens = lens;
+  else
+    free(lens);
+  if (count)
+    *count = k;
+  return k;
+}
+
+/* Remove one member (the first in insertion order when val is NULL). */
+int ar_set_spop(ArCore* core, const char* key, size_t klen, const char* val,
+                size_t vlen, char** out, size_t* outlen, int* wrongtype) {
+  if (out)
+    *out = NULL;
+  if (outlen)
+    *outlen = 0;
+  size_t b = 0;
+  int tier = 0;
+  ArEntry* e =
+      ar_entry_get_typed(core, key, klen, AR_TYPE_SET, &b, &tier, wrongtype);
+  if (!e)
+    return 0;
+  if (wrongtype && *wrongtype)
+    return -1;
+  ArSet* s = (ArSet*)e->obj;
+  ArSetMember* m = val ? set_find(s, val, vlen) : s->head;
+  if (!m)
+    return 0;
+  size_t mlen = m->vlen;
+  char* copy = ar_xmemdup(m->val, mlen);
+  size_t old_pay = set_obj_bytes(s);
+  set_unlink(s, m);
+  free(m->val);
+  free(m);
+  s->nmembers--;
+  size_t new_pay = set_obj_bytes(s);
+  if (old_pay >= new_pay) {
+    ar_mem_sub(core, old_pay - new_pay);
+    ar_type_stats_bytes_delta(core, e->type, -(int64_t)(old_pay - new_pay));
+  }
+  if (s->nmembers == 0)
+    ar_entry_free_ex(core, b, tier, e);
+  else
+    ar_watch_touch(core, key, klen);
+  if (out)
+    *out = copy;
+  else
+    free(copy);
+  if (outlen)
+    *outlen = copy ? mlen : 0;
+  return 1;
+}
+
+/* Pop up to `count` members from either end of a zset.
+ * from_min: pop the lowest scores; else the highest.
+ * Members are written to *out (caller frees each string); the count of
+ * popped members is returned, or -1 on WRONGTYPE. */
+int ar_zset_zpop(ArCore* core, const char* key, size_t klen, int count,
+                 int from_min, char*** out, size_t** outlens, double** scores,
+                 int* wrongtype) {
+  if (out)
+    *out = NULL;
+  if (outlens)
+    *outlens = NULL;
+  if (scores)
+    *scores = NULL;
+  size_t b = 0;
+  int tier = 0;
+  ArEntry* e =
+      ar_entry_get_typed(core, key, klen, AR_TYPE_ZSET, &b, &tier, wrongtype);
+  if (!e)
+    return 0;
+  if (wrongtype && *wrongtype)
+    return -1;
+  ArZSet* z = (ArZSet*)e->obj;
+  if (z->len == 0 || count <= 0)
+    return 0;
+  if (count > (int)z->len)
+    count = (int)z->len;
+  char** vals = (char**)calloc((size_t)count, sizeof(char*));
+  size_t* lens = (size_t*)calloc((size_t)count, sizeof(size_t));
+  double* scs = (double*)calloc((size_t)count, sizeof(double));
+  if (!vals || !lens || !scs) {
+    free(vals);
+    free(lens);
+    free(scs);
+    return -1;
+  }
+  size_t old_pay = zset_obj_bytes(z);
+  int popped = 0;
+  for (int i = 0; i < count; ++i) {
+    /* The array stays sorted ascending, so the min is at 0 and the max at
+     * the tail; pop from the tail and shift down. */
+    size_t idx = from_min ? 0 : z->len - 1;
+    vals[i] = ar_xmemdup(z->arr[idx].member, z->arr[idx].mlen);
+    lens[i] = z->arr[idx].mlen;
+    scs[i] = z->arr[idx].score;
+    free(z->arr[idx].member);
+    memmove(&z->arr[idx], &z->arr[idx + 1],
+            (z->len - idx - 1) * sizeof(ArZNode));
+    z->len--;
+    popped++;
+  }
+  size_t new_pay = zset_obj_bytes(z);
+  if (old_pay >= new_pay) {
+    ar_mem_sub(core, old_pay - new_pay);
+    ar_type_stats_bytes_delta(core, e->type, -(int64_t)(old_pay - new_pay));
+  }
+  if (z->len == 0)
+    ar_entry_free_ex(core, b, tier, e);
+  else
+    ar_watch_touch(core, key, klen);
+  if (out)
+    *out = vals;
+  else {
+    for (int i = 0; i < popped; ++i)
+      free(vals[i]);
+    free(vals);
+  }
+  if (outlens)
+    *outlens = lens;
+  else
+    free(lens);
+  if (scores)
+    *scores = scs;
+  else
+    free(scs);
+  return popped;
+}
+
+/* ---- STREAM type (append-only log of id -> field/value entries) ---- */
+
+/* Parse "<ms>-<seq>" or "<ms>" (seq defaults to 0). Returns 0 on success. */
+int ar_stream_parse_id(const char* p, size_t n, uint64_t* ms, uint64_t* seq) {
+  if (!p || n == 0 || n > 64)
+    return -1;
+  char buf[65];
+  memcpy(buf, p, n);
+  buf[n] = '\0';
+  char* dash = strchr(buf, '-');
+  if (dash) {
+    *dash = '\0';
+    char* end = NULL;
+    unsigned long long v = strtoull(buf, &end, 10);
+    if (end == buf || *end != '\0')
+      return -1;
+    *ms = (uint64_t)v;
+    const char* s = dash + 1;
+    if (*s == '\0') {
+      *seq = 0;
+      return 0;
+    }
+    end = NULL;
+    unsigned long long q = strtoull(s, &end, 10);
+    if (end == s || *end != '\0')
+      return -1;
+    *seq = (uint64_t)q;
+    return 0;
+  }
+  char* end = NULL;
+  unsigned long long v = strtoull(buf, &end, 10);
+  if (end == buf || *end != '\0')
+    return -1;
+  *ms = (uint64_t)v;
+  *seq = 0;
+  return 0;
+}
+
+int ar_stream_format_id(uint64_t ms, uint64_t seq, char* buf, size_t cap) {
+  int n = snprintf(buf, cap, "%llu-%llu", (unsigned long long)ms,
+                   (unsigned long long)seq);
+  return (n < 0 || (size_t)n >= cap) ? -1 : n;
+}
+
+/* Append one entry. id_ms/id_seq are the explicit id; when auto_id is set
+ * the server picks the next id. Returns the entry id in out_id, or NULL. */
+int ar_stream_xadd(ArCore* core, const char* key, size_t klen, int auto_id,
+                   uint64_t id_ms, uint64_t id_seq, int nfields,
+                   const char** names, const size_t* nlens, const char** vals,
+                   const size_t* vlens, char* out_id, size_t out_cap,
+                   int* wrongtype) {
+  if (wrongtype)
+    *wrongtype = 0;
+  if (!core || nfields <= 0)
+    return -1;
+  size_t b = 0;
+  int tier = 0;
+  ArEntry* e =
+      ar_entry_get_or_create(core, key, klen, AR_TYPE_STREAM, &b, &tier, wrongtype);
+  if (!e)
+    return -1;
+  ArStream* st = (ArStream*)e->obj;
+  size_t old_pay = stream_obj_bytes(st);
+
+  uint64_t ms = id_ms;
+  uint64_t seq = id_seq;
+  if (auto_id) {
+    uint64_t now = ar_now_ms();
+    /* Redis: an explicit id of ms-0 bumps the sequence; auto ids reuse the
+     * same millisecond with an incrementing sequence. */
+    if (now > st->last_ms) {
+      ms = now;
+      seq = 0;
+    } else {
+      ms = st->last_ms;
+      seq = st->last_seq + 1;
+    }
+  } else {
+    if (ms < st->last_ms || (ms == st->last_ms && seq <= st->last_seq)) {
+      ar_entry_free_ex(core, b, tier, e);
+      return -2; /* id must be greater than the last one */
+    }
+    if (ms == st->last_ms)
+      seq = st->last_seq + 1;
+  }
+
+  ArStreamEntry* ent = (ArStreamEntry*)calloc(1, sizeof(ArStreamEntry));
+  if (!ent) {
+    ar_entry_free_ex(core, b, tier, e);
+    return -1;
+  }
+  ent->ms = ms;
+  ent->seq = seq;
+  ent->nfields = (size_t)nfields;
+  ArStreamField* lastf = NULL;
+  for (int i = 0; i < nfields; ++i) {
+    ArStreamField* f = (ArStreamField*)calloc(1, sizeof(ArStreamField));
+    if (!f)
+      break;
+    f->name = ar_xmemdup(names[i], nlens[i]);
+    f->val = ar_xmemdup(vals[i], vlens[i]);
+    if (!f->name || !f->val) {
+      free(f->name);
+      free(f->val);
+      free(f);
+      break;
+    }
+    f->nlen = nlens[i];
+    f->vlen = vlens[i];
+    if (lastf)
+      lastf->next = f;
+    else
+      ent->fields = f;
+    lastf = f;
+  }
+  if (st->tail)
+    st->tail->next = ent;
+  else
+    st->head = ent;
+  st->tail = ent;
+  st->len++;
+  st->last_ms = ms;
+  st->last_seq = seq;
+
+  size_t new_pay = stream_obj_bytes(st);
+  if (new_pay >= old_pay) {
+    ar_mem_add(core, new_pay - old_pay);
+    ar_type_stats_bytes_delta(core, e->type, (int64_t)(new_pay - old_pay));
+    ar_type_stats_note_bigkey(core, e->type, new_pay);
+  }
+  e->last_access = ++core->clock;
+  ar_maybe_evict_pub(core);
+  ar_watch_touch(core, key, klen);
+  if (ar_stream_format_id(ms, seq, out_id, out_cap) < 0) {
+    ar_entry_free_ex(core, b, tier, e);
+    return -1;
+  }
+  return 1;
+}
+
+int64_t ar_stream_xlen(ArCore* core, const char* key, size_t klen,
+                       int* wrongtype) {
+  ArEntry* e =
+      ar_entry_get_typed(core, key, klen, AR_TYPE_STREAM, NULL, NULL, wrongtype);
+  if (!e)
+    return 0;
+  if (wrongtype && *wrongtype)
+    return -1;
+  return (int64_t)((ArStream*)e->obj)->len;
+}
+
+/* Copy entries with id > (ms,seq) into out (caller frees). */
+int ar_stream_xrange(ArCore* core, const char* key, size_t klen, uint64_t from_ms,
+                     uint64_t from_seq, uint64_t to_ms, uint64_t to_seq,
+                     int64_t count, ArStreamEntry*** out, int* wrongtype) {
+  if (out)
+    *out = NULL;
+  ArEntry* e =
+      ar_entry_get_typed(core, key, klen, AR_TYPE_STREAM, NULL, NULL, wrongtype);
+  if (!e)
+    return 0;
+  if (wrongtype && *wrongtype)
+    return -1;
+  ArStream* st = (ArStream*)e->obj;
+  int cap = 0;
+  for (ArStreamEntry* x = st->head; x; x = x->next) {
+    if (x->ms < from_ms || (x->ms == from_ms && x->seq <= from_seq))
+      continue;
+    if (x->ms > to_ms || (x->ms == to_ms && x->seq > to_seq))
+      break;
+    cap++;
+  }
+  if (cap == 0)
+    return 0;
+  if (count > 0 && cap > count)
+    cap = (int)count;
+  ArStreamEntry** arr = (ArStreamEntry**)calloc((size_t)cap, sizeof(void*));
+  if (!arr)
+    return -1;
+  int k = 0;
+  for (ArStreamEntry* x = st->head; x && k < cap; x = x->next) {
+    if (x->ms < from_ms || (x->ms == from_ms && x->seq <= from_seq))
+      continue;
+    if (x->ms > to_ms || (x->ms == to_ms && x->seq > to_seq))
+      break;
+    arr[k++] = x;
+  }
+  if (out)
+    *out = arr;
+  else
+    free(arr);
+  return k;
 }

@@ -151,7 +151,7 @@ size_t ar_core_list_pinned(ArCore* core, char** out_keys, size_t max_out);
 uint64_t ar_core_nkeys(ArCore* core);
 
 /* A7 — typed pressure signals (INFO; policy may react; kernels stay C) */
-uint64_t ar_core_type_keys(ArCore* core, int type);   /* 0=string..3=zset */
+uint64_t ar_core_type_keys(ArCore* core, int type);   /* 0=string..3=zset,4=set */
 uint64_t ar_core_type_bytes(ArCore* core, int type);
 uint64_t ar_core_bigkey_bytes(ArCore* core);
 const char* ar_core_bigkey_type_name(ArCore* core);
