@@ -184,10 +184,9 @@ Run: `python3 scripts/bench.py --port 16379 -n 300 --pipeline 30`
 ## Command coverage / 命令覆盖
 
 The table lists the **pure-Aura engine** (`AURA_REDIS_ENGINE=aura`,
-`src/redis/commands.aura`) — 93 commands. The native C plane
+`src/redis/commands.aura`) — 113 commands. The native C plane
 (`native/src/ar_server.c`) has its own contract, wider in the server
-commands: [`docs/commands.md`](docs/commands.md)
-- Aura language traps hit here: [`docs/aura-traps.md`](docs/aura-traps.md).
+commands: [`docs/commands.md`](docs/commands.md).
 
 | Command | Status | Notes |
 |---------|--------|-------|
@@ -202,18 +201,26 @@ commands: [`docs/commands.md`](docs/commands.md)
 | KEYS / DBSIZE / RANDOMKEY / TYPE | ✅ | KEYS: `*` and prefix `foo*` |
 | INFO / TIME / CLIENT / COMMAND | ✅ | CLIENT SETNAME/GETNAME/ID; COMMAND COUNT |
 | RENAME / RENAMENX / TOUCH | ✅ | |
-| FLUSHDB / FLUSHALL | ✅ | |
+| FLUSHDB / FLUSHALL | ✅ | FLUSHALL clears every database |
+| SELECT / SWAPDB | ✅ | 16 databases, one keyspace each, per connection |
 | TTL / PTTL / EXPIRE / PEXPIRE / EXPIRETIME / PEXPIRETIME / PERSIST | ✅ | lazy expiry; EXPIRE takes `NX`/`XX`/`GT`/`LT` |
 | QUIT / RESET | ✅ | RESET drops the connection state |
 | LPUSH / RPUSH / LPUSHX / RPUSHX | ✅ | |
 | LPOP / RPOP | ✅ | with an optional count |
 | LLEN / LINDEX / LRANGE / LREM / LINSERT / LSET / LPOS / LTRIM | ✅ | |
 | LMOVE / RPOPLPUSH | ✅ | |
+| SORT | ✅ | numbers first, then the strings |
 | HSET / HGET / HDEL / HGETALL / HLEN / HSCAN / HINCRBY | ✅ | HSCAN: cursor + flat pairs |
+| HSETNX / HSTRLEN / HINCRBYFLOAT / HRANDFIELD | ✅ | |
 | SADD / SREM / SCARD / SISMEMBER / SMEMBERS / SPOP / SSCAN | ✅ | |
+| SMOVE / SINTER / SUNION / SDIFF / SINTERSTORE | ✅ | |
 | ZADD / ZSCORE / ZREM / ZCARD / ZINCRBY / ZCOUNT | ✅ | |
-| ZRANGE / ZREVRANGE / ZRANGEBYSCORE / ZSCAN / ZPOPMIN / ZPOPMAX | ✅ | ZRANGEBYSCORE: `WITHSCORES`, `LIMIT` |
-| XADD / XLEN / XRANGE / XREAD / XDEL | ✅ | |
+| ZRANGE / ZREVRANGE / ZRANGEBYSCORE / ZRANGEBYLEX / ZSCAN | ✅ | ZRANGEBYSCORE: `WITHSCORES`, `LIMIT` |
+| ZRANGESTORE / ZREMRANGEBYSCORE / ZPOPMIN / ZPOPMAX | ✅ | |
+| XADD / XLEN / XRANGE / XREAD / XDEL / XACK / XTRIM | ✅ | no consumer groups yet |
+
+Not implemented by the engine: `BLPOP` / `BRPOP` (blocking pops), `DUMP` /
+`OBJECT` (the RDB encoding).
 
 The two engines are compared byte for byte against a stock redis by
 [`tests/test_command_sweep.py`](tests/test_command_sweep.py) and
