@@ -792,9 +792,10 @@ size_t ar_hscan(ArCore* core, const char* key, size_t klen, uint64_t cursor,
   size_t* elens = NULL;
   size_t n = 0, cap = 0;
   uint64_t idx = cursor;
-  int slots = 0;
 
-  while (slots < max_slots) {
+  /* COUNT is a number of fields, not of buckets: redis returns up to COUNT
+   * fields per call, so a small hash comes back whole. */
+  while (n < (size_t)max_slots * 2) {
     for (ArHashField* f = h->buckets[idx]; f; f = f->next) {
       if (match_all || ar_glob_match(pat, patlen, f->field, f->flen)) {
         if (!hscan_push(&elems, &elens, &n, &cap, f->field, f->flen) ||
@@ -803,7 +804,6 @@ size_t ar_hscan(ArCore* core, const char* key, size_t klen, uint64_t cursor,
         }
       }
     }
-    slots++;
     idx++;
     if (idx >= (uint64_t)h->nbuckets) {
       idx = 0;

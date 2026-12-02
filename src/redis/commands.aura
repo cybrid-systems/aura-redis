@@ -1294,6 +1294,19 @@
            (resp-encode-error "ERR wrong number of arguments for 'xdel' command")
            (resp-encode-int (store-stream-xdel *redis-db* (arg-at args 1) (arg-at args 2)))))
 
+        ; OBJECT subcommand key — redis names the unknown subcommand.
+        ((cmd-eq? cmd "OBJECT")
+         (if (< nargs 2)
+           (resp-encode-error "ERR wrong number of arguments for 'object' command")
+           (if (and (= nargs 3) (string=? (ascii-upcase (arg-at args 1)) "ENCODING"))
+             (let ((e (store-touch! *redis-db* (arg-at args 2))))
+               (if (not e)
+                 *RESP-NULL*
+                 (resp-encode-bulk "embstr")))
+             (resp-encode-error
+               (string-append "ERR unknown subcommand '" (arg-at args 1)
+                              "'. Try OBJECT HELP.")))))
+
         ; RESET drops the connection state (the engine keeps none) and
         ; answers like redis.
         ((cmd-eq? cmd "RESET")

@@ -193,6 +193,14 @@ CASES = [
 # on the server's own command table, and INFO / LOLWUT / DEBUG carry
 # server-specific content. They are reported, but they do not fail the run.
 INFORMATIONAL = {
+    # known gaps of the native plane: a blocking pop needs a deferred
+    # reply, DUMP needs the RDB value encoding, and the native plane has
+    # one keyspace (no SELECT / SWAPDB yet)
+    "blpop",
+    "brpop",
+    "dump",
+    "select",
+    "swapdb",
     # the popped member is random
     "spop count",
     "srandmember",

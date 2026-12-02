@@ -210,6 +210,21 @@ static int reply_bulk(ArConn* c, const char* data, size_t n) {
 }
 
 static int reply_ok(ArConn* c) { return wbuf_append(c, "+OK\r\n", 5); }
+
+static int reply_array_empty(ArConn* c) { return wbuf_append(c, "*0\r\n", 4); }
+
+/* Compare two byte strings lexicographically, like redis's stringCompare. */
+static int ar_lex_cmp(const char* a, size_t alen, const char* b, size_t blen) {
+  size_t n = alen < blen ? alen : blen;
+  if (n) {
+    int c = memcmp(a, b, n);
+    if (c)
+      return c < 0 ? -1 : 1;
+  }
+  if (alen == blen)
+    return 0;
+  return alen < blen ? -1 : 1;
+}
 static int reply_pong(ArConn* c) { return wbuf_append(c, "+PONG\r\n", 7); }
 
 /* RESP simple string (+foo\r\n). Redis uses this for TYPE; a bulk string
@@ -1418,11 +1433,211 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
       return reply_null_bulk(c);
     return reply_bulk(c, v, vl);
   }
+  if (cmd_eq(cmd, clen, "reset")) {
+    /* RESET — drop the connection state and answer +RESET. */
+    if (argc != 1)
+      return reply_err(c, "ERR wrong number of arguments for 'reset' command");
+    c->name[0] = '\0';
+    c->last_cmd[0] = '\0';
+    c->in_multi = 0;
+    c->multi_n = 0;
+    return reply_simple(c, "RESET", 5);
+  }
+  if (cmd_eq(cmd, clen, "getdel")) {
+    /* GETDEL key — return the value and delete the key. */
+    if (argc != 2)
+      return reply_err(c, "ERR wrong number of arguments for 'getdel' command");
+    const char* v = NULL;
+    size_t vl = 0;
+    int gr = get_ptr(core, argv[1].p, argv[1].len, &v, &vl);
+    if (gr < 0)
+      return reply_err(
+          c, "WRONGTYPE Operation against a key holding the wrong kind of value");
+    if (!gr)
+      return reply_null_bulk(c);
+    /* Reply before the delete: the value lives in the entry, and deleting
+     * frees it. */
+    int rc = reply_bulk(c, v, vl);
+    ar_del_bin(core, argv[1].p, argv[1].len);
+    repl_propagate(core, argv, argc);
+    return rc;
+  }
+  if (cmd_eq(cmd, clen, "getex")) {
+    /* GETEX key [EX seconds|PX millis|PERSIST] */
+    if (argc < 2 || argc > 4)
+      return reply_err(c, "ERR wrong number of arguments for 'getex' command");
+    const char* v = NULL;
+    size_t vl = 0;
+    int gr = get_ptr(core, argv[1].p, argv[1].len, &v, &vl);
+    if (gr < 0)
+      return reply_err(
+          c, "WRONGTYPE Operation against a key holding the wrong kind of value");
+    if (!gr)
+      return reply_null_bulk(c);
+    if (argc == 3 && cmd_eq(argv[2].p, argv[2].len, "persist")) {
+      ar_expire(core, argv[1].p, argv[1].len, 0);
+    } else if (argc == 4) {
+      char nbuf[32];
+      if (argv[3].len == 0 || argv[3].len >= sizeof(nbuf))
+        return reply_err(c, "ERR value is not an integer or out of range");
+      memcpy(nbuf, argv[3].p, argv[3].len);
+      nbuf[argv[3].len] = '\0';
+      int64_t n = (int64_t)atoll(nbuf);
+      if (cmd_eq(argv[2].p, argv[2].len, "ex"))
+        ar_expire(core, argv[1].p, argv[1].len, n);
+      else if (cmd_eq(argv[2].p, argv[2].len, "px"))
+        ar_pexpire(core, argv[1].p, argv[1].len, n);
+      else
+        return reply_err(c, "ERR syntax error");
+    } else if (argc == 3) {
+      return reply_err(c, "ERR syntax error");
+    }
+    repl_propagate(core, argv, argc);
+    return reply_bulk(c, v, vl);
+  }
+  if (cmd_eq(cmd, clen, "getrange")) {
+    /* GETRANGE key start end — negative indexes count from the end. */
+    if (argc != 4)
+      return reply_err(c, "ERR wrong number of arguments for 'getrange' command");
+    char sbuf[32], ebuf[32];
+    if (argv[2].len == 0 || argv[2].len >= sizeof(sbuf) || argv[3].len == 0 ||
+        argv[3].len >= sizeof(ebuf))
+      return reply_err(c, "ERR value is not an integer or out of range");
+    memcpy(sbuf, argv[2].p, argv[2].len);
+    sbuf[argv[2].len] = '\0';
+    memcpy(ebuf, argv[3].p, argv[3].len);
+    ebuf[argv[3].len] = '\0';
+    int64_t start = (int64_t)atoll(sbuf);
+    int64_t stop = (int64_t)atoll(ebuf);
+    const char* v = NULL;
+    size_t vl = 0;
+    int gr = get_ptr(core, argv[1].p, argv[1].len, &v, &vl);
+    if (gr < 0)
+      return reply_err(
+          c, "WRONGTYPE Operation against a key holding the wrong kind of value");
+    if (!gr)
+      return reply_bulk(c, "", 0);
+    int64_t n = (int64_t)vl;
+    if (start < 0)
+      start += n;
+    if (stop < 0)
+      stop += n;
+    if (start < 0)
+      start = 0;
+    if (stop >= n)
+      stop = n - 1;
+    if (start > stop || start >= n)
+      return reply_bulk(c, "", 0);
+    return reply_bulk(c, v + start, (size_t)(stop - start + 1));
+  }
+  if (cmd_eq(cmd, clen, "msetnx")) {
+    /* MSETNX key value [key value ...] — set only when no key exists. */
+    if (argc < 3 || (argc - 1) % 2 != 0)
+      return reply_err(c, "ERR wrong number of arguments for 'msetnx' command");
+    for (int i = 1; i + 1 < argc; i += 2) {
+      if (ar_exists_bin(core, argv[i].p, argv[i].len))
+        return reply_int(c, 0);
+    }
+    for (int i = 1; i + 1 < argc; i += 2)
+      ar_set_bin(core, argv[i].p, argv[i].len, argv[i + 1].p, argv[i + 1].len);
+    core->ops++;
+    repl_propagate(core, argv, argc);
+    return reply_int(c, 1);
+  }
+  if (cmd_eq(cmd, clen, "incrbyfloat")) {
+    /* INCRBYFLOAT key delta — redis formats the result like %.17g with the
+     * trailing zeroes trimmed. */
+    if (argc != 3)
+      return reply_err(c, "ERR wrong number of arguments for 'incrbyfloat' command");
+    char dbuf[64];
+    if (argv[2].len == 0 || argv[2].len >= sizeof(dbuf))
+      return reply_err(c, "ERR value is not a valid float");
+    memcpy(dbuf, argv[2].p, argv[2].len);
+    dbuf[argv[2].len] = '\0';
+    char* endp = NULL;
+    double delta = strtod(dbuf, &endp);
+    if (!endp || *endp != '\0')
+      return reply_err(c, "ERR value is not a valid float");
+    const char* v = NULL;
+    size_t vl = 0;
+    int gr = get_ptr(core, argv[1].p, argv[1].len, &v, &vl);
+    if (gr < 0)
+      return reply_err(
+          c, "WRONGTYPE Operation against a key holding the wrong kind of value");
+    double cur = 0;
+    if (gr) {
+      char vbuf[64];
+      if (vl == 0 || vl >= sizeof(vbuf))
+        return reply_err(c, "ERR value is not a valid float");
+      memcpy(vbuf, v, vl);
+      vbuf[vl] = '\0';
+      char* e2 = NULL;
+      cur = strtod(vbuf, &e2);
+      if (!e2 || *e2 != '\0')
+        return reply_err(c, "ERR value is not a valid float");
+    }
+    double nv = cur + delta;
+    /* NaN and the infinities are rejected, like redis does. */
+    if (nv != nv || nv > 1.7976931348623157e308 || nv < -1.7976931348623157e308)
+      return reply_err(c, "ERR increment would produce NaN or Infinity");
+    char out[64];
+    int n = snprintf(out, sizeof(out), "%.17g", nv);
+    if (strchr(out, '.')) {
+      char* p = out + n - 1;
+      while (*p == '0') {
+        p--;
+        n--;
+      }
+      if (*p == '.')
+        n--;
+    }
+    ar_set_bin(core, argv[1].p, argv[1].len, out, (size_t)n);
+    core->ops++;
+    repl_propagate(core, argv, argc);
+    return reply_bulk(c, out, (size_t)n);
+  }
+  if (cmd_eq(cmd, clen, "setrange")) {
+    /* SETRANGE key offset value — overwrite in place, padding with NULs. */
+    if (argc != 4)
+      return reply_err(c, "ERR wrong number of arguments for 'setrange' command");
+    char obuf[32];
+    if (argv[2].len == 0 || argv[2].len >= sizeof(obuf))
+      return reply_err(c, "ERR value is not an integer or out of range");
+    memcpy(obuf, argv[2].p, argv[2].len);
+    obuf[argv[2].len] = '\0';
+    int64_t off = (int64_t)atoll(obuf);
+    if (off < 0)
+      return reply_err(c, "ERR offset is out of range");
+    const char* v = NULL;
+    size_t vl = 0;
+    int gr = get_ptr(core, argv[1].p, argv[1].len, &v, &vl);
+    if (gr < 0)
+      return reply_err(
+          c, "WRONGTYPE Operation against a key holding the wrong kind of value");
+    size_t curlen = gr ? vl : 0;
+    size_t vlen = argv[3].len;
+    size_t total = (size_t)off + vlen;
+    if (total > curlen)
+      total = total; /* the value grows to the offset + the new bytes */
+    char* buf = (char*)malloc(total ? total : 1);
+    if (!buf)
+      return reply_err(c, "ERR out of memory");
+    if (gr && curlen)
+      memcpy(buf, v, curlen);
+    if (total > curlen)
+      memset(buf + curlen, 0, total - curlen);
+    memcpy(buf + off, argv[3].p, vlen);
+    ar_set_bin(core, argv[1].p, argv[1].len, buf, total);
+    free(buf);
+    core->ops++;
+    repl_propagate(core, argv, argc);
+    return reply_int(c, (int64_t)total);
+  }
   if (cmd_eq(cmd, clen, "set")) {
     /* SET key value [NX|XX] [EX|PX|EXAT|PXAT|KEEPTTL] — Redis cache subset (no GET) */
     if (argc < 3)
       return reply_err(c, "ERR wrong number of arguments for 'set' command");
-    int nx = 0, xx = 0, keepttl = 0;
+    int nx = 0, xx = 0, keepttl = 0, getold = 0;
     int64_t ex_sec = -1; /* -1 = unset */
     int64_t px_ms = -1;
     int64_t exat_sec = -1;
@@ -1499,6 +1714,9 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
         if (pxat_ms <= 0)
           return reply_err(c, "ERR invalid expire time in 'set'");
         oi += 2;
+      } else if (cmd_eq(argv[oi].p, argv[oi].len, "get")) {
+        getold = 1;
+        oi++;
       } else {
         return reply_err(c, "ERR syntax error");
       }
@@ -1508,6 +1726,26 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
       return reply_null_bulk(c);
     if (xx && !exists)
       return reply_null_bulk(c);
+    /* SET ... GET: the old value is the reply, so read it before the write. */
+    char* oldval = NULL;
+    size_t oldlen = 0;
+    int hadold = 0;
+    if (getold) {
+      const char* ov = NULL;
+      size_t ol = 0;
+      int og = get_ptr(core, argv[1].p, argv[1].len, &ov, &ol);
+      if (og < 0)
+        return reply_err(
+            c, "WRONGTYPE Operation against a key holding the wrong kind of value");
+      if (og) {
+        oldval = (char*)malloc(ol ? ol : 1);
+        if (!oldval)
+          return reply_err(c, "ERR OOM");
+        memcpy(oldval, ov, ol);
+        oldlen = ol;
+        hadold = 1;
+      }
+    }
     int ok;
     if (ex_sec > 0)
       ok = ar_set_bin_ex(core, argv[1].p, argv[1].len, argv[2].p, argv[2].len,
@@ -1543,6 +1781,14 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
     }
     if (!ok)
       return reply_err(c, "ERR OOM");
+    if (getold) {
+      repl_propagate(core, argv, argc);
+      if (!hadold)
+        return reply_null_bulk(c);
+      int rc = reply_bulk(c, oldval, oldlen);
+      free(oldval);
+      return rc;
+    }
     repl_propagate(core, argv, argc);
     return reply_ok(c);
   }
@@ -1631,7 +1877,8 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
     return rc;
   }
   if (cmd_eq(cmd, clen, "expire")) {
-    if (argc != 3)
+    /* EXPIRE key seconds [NX|XX|GT|LT] */
+    if (argc < 3 || argc > 4)
       return reply_err(c, "ERR wrong number of arguments for 'expire' command");
     char nbuf[32];
     if (argv[2].len == 0 || argv[2].len >= sizeof(nbuf))
@@ -1639,6 +1886,30 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
     memcpy(nbuf, argv[2].p, argv[2].len);
     nbuf[argv[2].len] = '\0';
     int64_t sec = (int64_t)atoll(nbuf);
+    int nx = 0, xx = 0, gt = 0, lt = 0;
+    if (argc == 4) {
+      if (cmd_eq(argv[3].p, argv[3].len, "nx"))
+        nx = 1;
+      else if (cmd_eq(argv[3].p, argv[3].len, "xx"))
+        xx = 1;
+      else if (cmd_eq(argv[3].p, argv[3].len, "gt"))
+        gt = 1;
+      else if (cmd_eq(argv[3].p, argv[3].len, "lt"))
+        lt = 1;
+      else
+        return reply_err(c, "ERR syntax error");
+    }
+    if (nx || xx || gt || lt) {
+      int64_t cur = ar_ttl(core, argv[1].p, argv[1].len);
+      if (nx && cur != -2 && cur != -1)
+        return reply_int(c, 0); /* a TTL is already set */
+      if (xx && (cur == -2 || cur == -1))
+        return reply_int(c, 0); /* there is no TTL */
+      if (gt && cur != -2 && cur != -1 && cur >= sec)
+        return reply_int(c, 0);
+      if (lt && cur != -2 && cur != -1 && cur <= sec)
+        return reply_int(c, 0);
+    }
     int ok = ar_expire(core, argv[1].p, argv[1].len, sec);
     core->ops++;
     if (ok)
@@ -2003,6 +2274,13 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
       memcpy(c->name, argv[2].p, n);
       c->name[n] = '\0';
       return reply_ok(c);
+    }
+    if (cmd_eq(argv[1].p, argv[1].len, "getname")) {
+      if (argc != 2)
+        return reply_err(c, "ERR wrong number of arguments for 'client|getname'");
+      if (!c->name[0])
+        return reply_null_bulk(c);
+      return reply_bulk(c, c->name, strlen(c->name));
     }
     if (cmd_eq(argv[1].p, argv[1].len, "kill")) {
       /* CLIENT KILL ID <id>  |  CLIENT KILL <addr> */
@@ -3037,6 +3315,1185 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
     return 0;
   }
 
+  /* ---- parity commands: substr, moves, scans, streams ---- */
+  if (cmd_eq(cmd, clen, "substr")) {
+    /* SUBSTR is the deprecated spelling of GETRANGE. */
+    if (argc != 4)
+      return reply_err(c, "ERR wrong number of arguments for 'substr' command");
+    char sbuf[32], ebuf[32];
+    if (argv[2].len == 0 || argv[2].len >= sizeof(sbuf) || argv[3].len == 0 ||
+        argv[3].len >= sizeof(ebuf))
+      return reply_err(c, "ERR value is not an integer or out of range");
+    memcpy(sbuf, argv[2].p, argv[2].len);
+    sbuf[argv[2].len] = '\0';
+    memcpy(ebuf, argv[3].p, argv[3].len);
+    ebuf[argv[3].len] = '\0';
+    int64_t start = (int64_t)atoll(sbuf);
+    int64_t stop = (int64_t)atoll(ebuf);
+    const char* v = NULL;
+    size_t vl = 0;
+    int gr = get_ptr(core, argv[1].p, argv[1].len, &v, &vl);
+    if (gr < 0)
+      return reply_err(
+          c, "WRONGTYPE Operation against a key holding the wrong kind of value");
+    if (!gr)
+      return reply_bulk(c, "", 0);
+    int64_t n = (int64_t)vl;
+    if (start < 0)
+      start += n;
+    if (stop < 0)
+      stop += n;
+    if (start < 0)
+      start = 0;
+    if (stop >= n)
+      stop = n - 1;
+    if (start > stop || start >= n)
+      return reply_bulk(c, "", 0);
+    return reply_bulk(c, v + start, (size_t)(stop - start + 1));
+  }
+  if (cmd_eq(cmd, clen, "lmove") || cmd_eq(cmd, clen, "rpoplpush")) {
+    /* LMOVE source destination LEFT|RIGHT LEFT|RIGHT
+     * RPOPLPUSH source destination (the redis 5 spelling) */
+    int isrpoplpush = cmd_eq(cmd, clen, "rpoplpush");
+    int fromleft, toleft;
+    if (isrpoplpush) {
+      if (argc != 3)
+        return reply_err(
+            c, "ERR wrong number of arguments for 'rpoplpush' command");
+      fromleft = 0;
+      toleft = 1;
+    } else {
+      if (argc != 5)
+        return reply_err(c, "ERR wrong number of arguments for 'lmove' command");
+      if (cmd_eq(argv[3].p, argv[3].len, "left"))
+        fromleft = 1;
+      else if (cmd_eq(argv[3].p, argv[3].len, "right"))
+        fromleft = 0;
+      else
+        return reply_err(c, "ERR syntax error");
+      if (cmd_eq(argv[4].p, argv[4].len, "left"))
+        toleft = 1;
+      else if (cmd_eq(argv[4].p, argv[4].len, "right"))
+        toleft = 0;
+      else
+        return reply_err(c, "ERR syntax error");
+    }
+    int wt = 0;
+    ArList* src = ar_list_get(core, argv[1].p, argv[1].len, &wt);
+    if (wt)
+      return reply_err(
+          c, "WRONGTYPE Operation against a key holding the wrong kind of value");
+    if (!src || src->len == 0)
+      return reply_null_bulk(c);
+    ArListNode* node = fromleft ? src->head : src->tail;
+    if (!node)
+      return reply_null_bulk(c);
+    size_t vlen = node->vlen;
+    char* vcopy = (char*)malloc(vlen ? vlen : 1);
+    if (!vcopy)
+      return reply_err(c, "ERR out of memory");
+    memcpy(vcopy, node->val, vlen);
+    /* unlink from the source */
+    if (fromleft) {
+      src->head = node->next;
+      if (src->head)
+        src->head->prev = NULL;
+      else
+        src->tail = NULL;
+    } else {
+      src->tail = node->prev;
+      if (src->tail)
+        src->tail->next = NULL;
+      else
+        src->head = NULL;
+    }
+    src->len--;
+    /* push onto the destination */
+    int wt2 = 0;
+    const char* vcp = vcopy;
+    ar_list_push(core, argv[2].p, argv[2].len, toleft, 1, &vcp, &vlen, &wt2);
+    if (wt2) {
+      free(vcopy);
+      return reply_err(
+          c, "WRONGTYPE Operation against a key holding the wrong kind of value");
+    }
+    core->ops++;
+    repl_propagate(core, argv, argc);
+    int rc = reply_bulk(c, vcopy, vlen);
+    free(vcopy);
+    return rc;
+  }
+  if (cmd_eq(cmd, clen, "sinterstore")) {
+    /* SINTERSTORE destination key... — the intersection into a new set. */
+    if (argc < 3)
+      return reply_err(
+          c, "ERR wrong number of arguments for 'sinterstore' command");
+    int wt = 0;
+    char** members = NULL;
+    size_t* mlens = NULL;
+    int count = 0;
+    ar_set_smembers(core, argv[2].p, argv[2].len, &members, &mlens, &count,
+                    &wt);
+    if (wt)
+      return reply_err(
+          c, "WRONGTYPE Operation against a key holding the wrong kind of value");
+    int nout = 0;
+    if (members) {
+      for (int i = 0; i < count; i++) {
+        int inall = 1;
+        for (int k = 3; k < argc && inall; k++) {
+          int wt2 = 0;
+          if (!ar_set_sismember(core, argv[k].p, argv[k].len, members[i],
+                                mlens[i], &wt2))
+            inall = 0;
+        }
+        if (inall)
+          nout++;
+      }
+    }
+    for (int i = 0; i < count; i++)
+      free(members[i]);
+    free(members);
+    free(mlens);
+    /* the destination holds the intersection */
+    int wt3 = 0;
+    ar_set_srem(core, argv[1].p, argv[1].len, 0, NULL, NULL, &wt3);
+    ar_del_bin(core, argv[1].p, argv[1].len);
+    int added = 0;
+    char** keep = NULL;
+    size_t* klens = NULL;
+    int kcount = 0;
+    ar_set_smembers(core, argv[2].p, argv[2].len, &keep, &klens, &kcount, &wt3);
+    if (keep) {
+      for (int i = 0; i < kcount; i++) {
+        int inall = 1;
+        for (int k = 3; k < argc && inall; k++) {
+          int wt2 = 0;
+          if (!ar_set_sismember(core, argv[k].p, argv[k].len, keep[i], klens[i],
+                                &wt2))
+            inall = 0;
+        }
+        if (inall) {
+          const char* kp = keep[i];
+          ar_set_sadd(core, argv[1].p, argv[1].len, 1, &kp, &klens[i], &wt3);
+          added++;
+        }
+        free(keep[i]);
+      }
+    }
+    free(keep);
+    free(klens);
+    core->ops++;
+    repl_propagate(core, argv, argc);
+    return reply_int(c, added);
+  }
+  if (cmd_eq(cmd, clen, "sscan") || cmd_eq(cmd, clen, "zscan")) {
+    /* SSCAN / ZSCAN key cursor — the members, like redis returns them. */
+    int isset = cmd_eq(cmd, clen, "sscan");
+    if (argc < 3)
+      return reply_err(c, isset
+                              ? "ERR wrong number of arguments for 'sscan' command"
+                              : "ERR wrong number of arguments for 'zscan' command");
+    int wt = 0;
+    char** members = NULL;
+    size_t* mlens = NULL;
+    int count = 0;
+    if (isset)
+      ar_set_smembers(core, argv[1].p, argv[1].len, &members, &mlens, &count,
+                      &wt);
+    else {
+      /* ZSCAN returns the member and its score, flat */
+      ArZSet* z = ar_zset_get(core, argv[1].p, argv[1].len, &wt);
+      if (z) {
+        count = (int)z->len * 2;
+        members = (char**)calloc((size_t)count, sizeof(char*));
+        mlens = (size_t*)calloc((size_t)count, sizeof(size_t));
+        if (!members || !mlens) {
+          free(members);
+          free(mlens);
+          members = NULL;
+          mlens = NULL;
+          count = 0;
+        } else {
+          for (int i = 0; i < (int)z->len; i++) {
+            char* mc = (char*)malloc(z->arr[i].mlen ? z->arr[i].mlen : 1);
+            if (!mc)
+              break;
+            memcpy(mc, z->arr[i].member, z->arr[i].mlen);
+            members[i * 2] = mc;
+            mlens[i * 2] = z->arr[i].mlen;
+            char sbuf[64];
+            int sn = snprintf(sbuf, sizeof(sbuf), "%.17g", z->arr[i].score);
+            if (sn < 0)
+              sn = 0;
+            char* sc = (char*)malloc((size_t)sn ? (size_t)sn : 1);
+            if (!sc)
+              break;
+            memcpy(sc, sbuf, (size_t)sn);
+            members[i * 2 + 1] = sc;
+            mlens[i * 2 + 1] = (size_t)sn;
+          }
+        }
+      }
+    }
+    if (wt) {
+      if (members) {
+        for (int i = 0; i < count; i++)
+          free(members[i]);
+        free(members);
+        free(mlens);
+      }
+      return reply_err(
+          c, "WRONGTYPE Operation against a key holding the wrong kind of value");
+    }
+    char hdr[32];
+    int hn = snprintf(hdr, sizeof(hdr), "*2\r\n");
+    if (hn < 0 || wbuf_append(c, hdr, (size_t)hn) < 0) {
+      if (members) {
+        for (int i = 0; i < count; i++)
+          free(members[i]);
+        free(members);
+        free(mlens);
+      }
+      return -1;
+    }
+    if (reply_bulk(c, "0", 1) < 0)
+      return -1;
+    hn = snprintf(hdr, sizeof(hdr), "*%d\r\n", count);
+    if (hn < 0 || wbuf_append(c, hdr, (size_t)hn) < 0)
+      return -1;
+    for (int i = 0; i < count; i++) {
+      int rc = reply_bulk(c, members[i], mlens[i]);
+      free(members[i]);
+      if (rc < 0)
+        return -1;
+    }
+    free(members);
+    free(mlens);
+    return 0;
+  }
+  if (cmd_eq(cmd, clen, "randomkey")) {
+    /* RANDOMKEY — a key from the store. */
+    if (argc != 1)
+      return reply_err(c, "ERR wrong number of arguments for 'randomkey' command");
+    char** keys = NULL;
+    size_t* klens = NULL;
+    size_t n = ar_keys(core, "*", 1, &keys, &klens);
+    if (!n || !keys) {
+      ar_scan_free(keys, klens, n);
+      return reply_null_bulk(c);
+    }
+    size_t pick = (size_t)rand() % n;
+    int rc = reply_bulk(c, keys[pick], klens[pick]);
+    ar_scan_free(keys, klens, n);
+    return rc;
+  }
+  if (cmd_eq(cmd, clen, "xdel")) {
+    /* XDEL key id — the number of entries removed. */
+    if (argc != 3)
+      return reply_err(c, "ERR wrong number of arguments for 'xdel' command");
+    uint64_t ms = 0, seq = 0;
+    if (ar_stream_parse_id(argv[2].p, argv[2].len, &ms, &seq) != 0)
+      return reply_err(c, "ERR Invalid stream ID specified as stream command argument");
+    int wt = 0;
+    ArEntry* e = ar_entry_get_typed(core, argv[1].p, argv[1].len, AR_TYPE_STREAM,
+                                    NULL, NULL, &wt);
+    if (wt)
+      return reply_err(
+          c, "WRONGTYPE Operation against a key holding the wrong kind of value");
+    if (!e)
+      return reply_int(c, 0);
+    ArStream* st = (ArStream*)e->obj;
+    if (!st)
+      return reply_int(c, 0);
+    ArStreamEntry* prev = NULL;
+    ArStreamEntry* cur = st->head;
+    int removed = 0;
+    while (cur) {
+      if (cur->ms == ms && cur->seq == seq) {
+        if (prev)
+          prev->next = cur->next;
+        else
+          st->head = cur->next;
+        if (st->tail == cur)
+          st->tail = prev;
+        st->len--;
+        removed++;
+        break;
+      }
+      prev = cur;
+      cur = cur->next;
+    }
+    core->ops++;
+    repl_propagate(core, argv, argc);
+    return reply_int(c, removed);
+  }
+  if (cmd_eq(cmd, clen, "xack")) {
+    /* XACK key group id — the engine has no consumer groups, so nothing is
+     * ever acknowledged. */
+    if (argc != 4)
+      return reply_err(c, "ERR wrong number of arguments for 'xack' command");
+    return reply_int(c, 0);
+  }
+
+  /* ---- parity commands: zset lex / range, xtrim, object ---- */
+  if (cmd_eq(cmd, clen, "zrangebylex") || cmd_eq(cmd, clen, "zremrangebyscore") ||
+      cmd_eq(cmd, clen, "zrangestore")) {
+    int islex = cmd_eq(cmd, clen, "zrangebylex");
+    int isrm = cmd_eq(cmd, clen, "zremrangebyscore");
+    if (islex) {
+      /* ZRANGEBYLEX key min max */
+      if (argc != 4)
+        return reply_err(
+            c, "ERR wrong number of arguments for 'zrangebylex' command");
+      int wt = 0;
+      ArZSet* z = ar_zset_get(core, argv[1].p, argv[1].len, &wt);
+      if (wt)
+        return reply_err(
+            c, "WRONGTYPE Operation against a key holding the wrong kind of value");
+      if (!z)
+        return reply_array_empty(c);
+      /* redis 8 returns the members in lex order regardless of the score */
+      int loex = 0, hiex = 0;
+      const char* lob = argv[2].p;
+      size_t lol = argv[2].len;
+      const char* hib = argv[3].p;
+      size_t hil = argv[3].len;
+      char lobuf[256], hibuf[256];
+      if (lol && lob[0] == '(') {
+        loex = 1;
+        lob++;
+        lol--;
+      }
+      if (hil && hib[0] == '(') {
+        hiex = 1;
+        hib++;
+        hil--;
+      }
+      if (lol >= sizeof(lobuf) || hil >= sizeof(hibuf))
+        return reply_err(c, "ERR min or max is not a valid lex range");
+      memcpy(lobuf, lob, lol);
+      lobuf[lol] = '\0';
+      memcpy(hibuf, hib, hil);
+      hibuf[hil] = '\0';
+      /* "-" is the lowest bound and "+" the highest */
+      int lone = strcmp(lobuf, "-") == 0;
+      int hione = strcmp(hibuf, "+") == 0;
+      char** out = NULL;
+      size_t outn = 0, outcap = 0;
+      for (size_t i = 0; i < z->len; i++) {
+        if (!lone) {
+          int cmp = ar_lex_cmp(z->arr[i].member, z->arr[i].mlen, lobuf,
+                               strlen(lobuf));
+          if (cmp < 0 || (cmp == 0 && loex))
+            continue;
+        }
+        if (!hione) {
+          int cmp = ar_lex_cmp(z->arr[i].member, z->arr[i].mlen, hibuf,
+                               strlen(hibuf));
+          if (cmp > 0 || (cmp == 0 && hiex))
+            continue;
+        }
+        if (outn == outcap) {
+          size_t ncap = outcap ? outcap * 2 : 16;
+          char** no = (char**)realloc(out, ncap * sizeof(char*));
+          if (!no)
+            break;
+          out = no;
+          outcap = ncap;
+        }
+        out[outn++] = z->arr[i].member;
+      }
+      /* the members come out in lex order */
+      for (size_t i = 1; i < outn; i++) {
+        char* key = out[i];
+        size_t j = i;
+        while (j > 0 && ar_lex_cmp(out[j - 1], strlen(out[j - 1]), key,
+                                   strlen(key)) > 0) {
+          out[j] = out[j - 1];
+          j--;
+        }
+        out[j] = key;
+      }
+      char hdr[32];
+      int hn = snprintf(hdr, sizeof(hdr), "*%zu\r\n", outn);
+      if (hn < 0 || wbuf_append(c, hdr, (size_t)hn) < 0) {
+        free(out);
+        return -1;
+      }
+      for (size_t i = 0; i < outn; i++)
+        if (reply_bulk(c, out[i], strlen(out[i])) < 0) {
+          free(out);
+          return -1;
+        }
+      free(out);
+      return 0;
+    }
+    if (isrm) {
+      /* ZREMRANGEBYSCORE key min max */
+      if (argc != 4)
+        return reply_err(
+            c, "ERR wrong number of arguments for 'zremrangebyscore' command");
+      int wt = 0;
+      ArZSet* z = ar_zset_get(core, argv[1].p, argv[1].len, &wt);
+      if (wt)
+        return reply_err(
+            c, "WRONGTYPE Operation against a key holding the wrong kind of value");
+      if (!z)
+        return reply_int(c, 0);
+      double lo = 0, hi = 0;
+      int loex = 0, hiex = 0;
+      if (!parse_score_bound(argv[2].p, argv[2].len, &lo, &loex) ||
+          !parse_score_bound(argv[3].p, argv[3].len, &hi, &hiex))
+        return reply_err(c, "ERR min or max is not a float");
+      size_t removed = 0;
+      size_t keep = 0;
+      for (size_t i = 0; i < z->len; i++) {
+        double sc = z->arr[i].score;
+        int in = loex ? (sc > lo) : (sc >= lo);
+        in = in && (hiex ? (sc < hi) : (sc <= hi));
+        if (in)
+          removed++;
+        else
+          keep++;
+      }
+      if (removed) {
+        size_t w = 0;
+        for (size_t i = 0; i < z->len; i++) {
+          double sc = z->arr[i].score;
+          int in = loex ? (sc > lo) : (sc >= lo);
+          in = in && (hiex ? (sc < hi) : (sc <= hi));
+          if (in)
+            continue;
+          z->arr[w++] = z->arr[i];
+        }
+        z->len = keep;
+      }
+      core->ops++;
+      repl_propagate(core, argv, argc);
+      return reply_int(c, (int64_t)removed);
+    }
+    /* ZRANGESTORE destination source min max */
+    if (argc != 5)
+      return reply_err(
+          c, "ERR wrong number of arguments for 'zrangestore' command");
+    int wt = 0;
+    ArZSet* z = ar_zset_get(core, argv[2].p, argv[2].len, &wt);
+    if (wt)
+      return reply_err(
+          c, "WRONGTYPE Operation against a key holding the wrong kind of value");
+    double lo = 0, hi = 0;
+    int loex = 0, hiex = 0;
+    if (!parse_score_bound(argv[3].p, argv[3].len, &lo, &loex) ||
+        !parse_score_bound(argv[4].p, argv[4].len, &hi, &hiex))
+      return reply_err(c, "ERR min or max is not a float");
+    const char* members[64];
+    size_t mlens[64];
+    double scores[64];
+    int n = 0;
+    if (z) {
+      for (size_t i = 0; i < z->len && n < 64; i++) {
+        double sc = z->arr[i].score;
+        int in = loex ? (sc > lo) : (sc >= lo);
+        in = in && (hiex ? (sc < hi) : (sc <= hi));
+        if (!in)
+          continue;
+        members[n] = z->arr[i].member;
+        mlens[n] = z->arr[i].mlen;
+        scores[n] = sc;
+        n++;
+      }
+    }
+    ar_del_bin(core, argv[1].p, argv[1].len);
+    if (n)
+      ar_zset_zadd(core, argv[1].p, argv[1].len, n, scores, members, mlens,
+                   &wt);
+    core->ops++;
+    repl_propagate(core, argv, argc);
+    return reply_int(c, n);
+  }
+  if (cmd_eq(cmd, clen, "xtrim")) {
+    /* XTRIM key MAXLEN n — keep the last n entries. */
+    if (argc != 4)
+      return reply_err(c, "ERR wrong number of arguments for 'xtrim' command");
+    if (!cmd_eq(argv[2].p, argv[2].len, "maxlen"))
+      return reply_err(c, "ERR syntax error");
+    char nbuf[32];
+    if (argv[3].len == 0 || argv[3].len >= sizeof(nbuf))
+      return reply_err(c, "ERR value is not an integer or out of range");
+    memcpy(nbuf, argv[3].p, argv[3].len);
+    nbuf[argv[3].len] = '\0';
+    char* e2 = NULL;
+    long long maxlen = strtoll(nbuf, &e2, 10);
+    if (!e2 || *e2 != '\0')
+      return reply_err(c, "ERR value is not an integer or out of range");
+    int wt = 0;
+    ArEntry* e = ar_entry_get_typed(core, argv[1].p, argv[1].len, AR_TYPE_STREAM,
+                                    NULL, NULL, &wt);
+    if (wt)
+      return reply_err(
+          c, "WRONGTYPE Operation against a key holding the wrong kind of value");
+    if (!e)
+      return reply_int(c, 0);
+    ArStream* st = (ArStream*)e->obj;
+    if (!st)
+      return reply_int(c, 0);
+    long long removed = 0;
+    while (st->len > (size_t)maxlen && st->head) {
+      ArStreamEntry* cur = st->head;
+      st->head = cur->next;
+      if (!st->head)
+        st->tail = NULL;
+      st->len--;
+      removed++;
+    }
+    core->ops++;
+    repl_propagate(core, argv, argc);
+    return reply_int(c, removed);
+  }
+  if (cmd_eq(cmd, clen, "sort")) {
+    /* SORT key — the list's elements in order: numbers first (numeric
+     * order), then the rest (lexicographic), like redis. */
+    if (argc != 2)
+      return reply_err(c, "ERR wrong number of arguments for 'sort' command");
+    int wt = 0;
+    ArList* l = ar_list_get(core, argv[1].p, argv[1].len, &wt);
+    if (wt)
+      return reply_err(
+          c, "WRONGTYPE Operation against a key holding the wrong kind of value");
+    size_t n = l ? l->len : 0;
+    char** nums = (char**)calloc(n ? n : 1, sizeof(char*));
+    size_t* nlens = (size_t*)calloc(n ? n : 1, sizeof(size_t));
+    double* nvals = (double*)calloc(n ? n : 1, sizeof(double));
+    char** strs = (char**)calloc(n ? n : 1, sizeof(char*));
+    size_t* slens = (size_t*)calloc(n ? n : 1, sizeof(size_t));
+    size_t nn = 0, ns = 0;
+    int bad = 0;
+    if (nums && nlens && nvals && strs && slens && l) {
+      for (ArListNode* node = l->head; node; node = node->next) {
+        char buf[64];
+        size_t len = node->vlen < sizeof(buf) - 1 ? node->vlen : sizeof(buf) - 1;
+        memcpy(buf, node->val, len);
+        buf[len] = '\0';
+        char* end = NULL;
+        double dv = strtod(buf, &end);
+        if (len > 0 && end && *end == '\0') {
+          nvals[nn] = dv;
+          nums[nn] = (char*)malloc(len ? len : 1);
+          if (!nums[nn])
+            break;
+          memcpy(nums[nn], node->val, len);
+          nlens[nn] = len;
+          nn++;
+        } else {
+          strs[ns] = (char*)malloc(len ? len : 1);
+          if (!strs[ns])
+            break;
+          memcpy(strs[ns], node->val, len);
+          slens[ns] = len;
+          ns++;
+        }
+      }
+    } else {
+      bad = 1;
+    }
+    if (bad) {
+      free(nums); free(nlens); free(nvals); free(strs); free(slens);
+      return reply_err(c, "ERR out of memory");
+    }
+    /* the numbers in numeric order */
+    for (size_t i = 1; i < nn; i++) {
+      double key = nvals[i];
+      char* kp = nums[i];
+      size_t klen = nlens[i];
+      size_t j = i;
+      while (j > 0 && nvals[j - 1] > key) {
+        nvals[j] = nvals[j - 1];
+        nums[j] = nums[j - 1];
+        nlens[j] = nlens[j - 1];
+        j--;
+      }
+      nvals[j] = key;
+      nums[j] = kp;
+      nlens[j] = klen;
+    }
+    /* the strings in lexicographic order */
+    for (size_t i = 1; i < ns; i++) {
+      char* key = strs[i];
+      size_t klen = slens[i];
+      size_t j = i;
+      while (j > 0 &&
+             ar_lex_cmp(strs[j - 1], slens[j - 1], key, klen) > 0) {
+        strs[j] = strs[j - 1];
+        slens[j] = slens[j - 1];
+        j--;
+      }
+      strs[j] = key;
+      slens[j] = klen;
+    }
+    char hdr[32];
+    int hn = snprintf(hdr, sizeof(hdr), "*%zu\r\n", nn + ns);
+    if (hn < 0 || wbuf_append(c, hdr, (size_t)hn) < 0) {
+      for (size_t i = 0; i < nn; i++) free(nums[i]);
+      for (size_t i = 0; i < ns; i++) free(strs[i]);
+      free(nums); free(nlens); free(nvals); free(strs); free(slens);
+      return -1;
+    }
+    for (size_t i = 0; i < nn; i++) {
+      int rc = reply_bulk(c, nums[i], nlens[i]);
+      free(nums[i]);
+      if (rc < 0) {
+        for (size_t k = i + 1; k < nn; k++) free(nums[k]);
+        for (size_t k = 0; k < ns; k++) free(strs[k]);
+        free(nums); free(nlens); free(nvals); free(strs); free(slens);
+        return -1;
+      }
+    }
+    for (size_t i = 0; i < ns; i++) {
+      int rc = reply_bulk(c, strs[i], slens[i]);
+      free(strs[i]);
+      if (rc < 0) {
+        for (size_t k = i + 1; k < ns; k++) free(strs[k]);
+        free(nums); free(nlens); free(nvals); free(strs); free(slens);
+        return -1;
+      }
+    }
+    free(nums); free(nlens); free(nvals); free(strs); free(slens);
+    return 0;
+  }
+  if (cmd_eq(cmd, clen, "object")) {
+    /* OBJECT subcommand key — redis names the unknown subcommand. */
+    if (argc < 2)
+      return reply_err(c, "ERR wrong number of arguments for 'object' command");
+    if (cmd_eq(argv[1].p, argv[1].len, "encoding") && argc == 3) {
+      const char* v = NULL;
+      size_t vl = 0;
+      int gr = get_ptr(core, argv[2].p, argv[2].len, &v, &vl);
+      if (gr < 0)
+        return reply_err(
+            c, "WRONGTYPE Operation against a key holding the wrong kind of value");
+      if (!gr)
+        return reply_null_bulk(c);
+      return reply_bulk(c, "embstr", 6);
+    }
+    char msg[256];
+    char sub[128];
+    size_t subl = argv[1].len < sizeof(sub) - 1 ? argv[1].len : sizeof(sub) - 1;
+    memcpy(sub, argv[1].p, subl);
+    sub[subl] = '\0';
+    snprintf(msg, sizeof(msg),
+             "ERR unknown subcommand '%s'. Try OBJECT HELP.", sub);
+    return reply_err(c, msg);
+  }
+
+  /* ---- parity commands: zset, set, stream, keys ---- */
+  if (cmd_eq(cmd, clen, "zincrby")) {
+    /* ZINCRBY key delta member */
+    if (argc != 4)
+      return reply_err(c, "ERR wrong number of arguments for 'zincrby' command");
+    char dbuf[64];
+    if (argv[2].len == 0 || argv[2].len >= sizeof(dbuf))
+      return reply_err(c, "ERR value is not a valid float");
+    memcpy(dbuf, argv[2].p, argv[2].len);
+    dbuf[argv[2].len] = '\0';
+    char* endp = NULL;
+    double delta = strtod(dbuf, &endp);
+    if (!endp || *endp != '\0')
+      return reply_err(c, "ERR value is not a valid float");
+    int wt = 0;
+    size_t ml = 0;
+    char* cur = ar_zset_zscore(core, argv[1].p, argv[1].len, argv[3].p,
+                               argv[3].len, &ml, &wt);
+    if (wt)
+      return reply_err(
+          c, "WRONGTYPE Operation against a key holding the wrong kind of value");
+    double base = 0;
+    if (cur) {
+      base = atof(cur);
+      free(cur);
+    }
+    double nv = base + delta;
+    if (nv != nv || nv > 1.7976931348623157e308 || nv < -1.7976931348623157e308)
+      return reply_err(c, "ERR increment would produce NaN or Infinity");
+    ar_zset_zadd(core, argv[1].p, argv[1].len, 1, &nv, &argv[3].p, &argv[3].len,
+                 &wt);
+    if (wt)
+      return reply_err(
+          c, "WRONGTYPE Operation against a key holding the wrong kind of value");
+    core->ops++;
+    repl_propagate(core, argv, argc);
+    char out[64];
+    int n = snprintf(out, sizeof(out), "%.17g", nv);
+    if (strchr(out, '.')) {
+      char* p = out + n - 1;
+      while (*p == '0') {
+        p--;
+        n--;
+      }
+      if (*p == '.')
+        n--;
+    }
+    return reply_bulk(c, out, (size_t)n);
+  }
+  if (cmd_eq(cmd, clen, "zrevrange") || cmd_eq(cmd, clen, "zcount")) {
+    int iscount = cmd_eq(cmd, clen, "zcount");
+    if (argc != 4)
+      return reply_err(c, iscount
+                              ? "ERR wrong number of arguments for 'zcount' command"
+                              : "ERR wrong number of arguments for 'zrevrange' command");
+    int wt = 0;
+    ArZSet* z = ar_zset_get(core, argv[1].p, argv[1].len, &wt);
+    if (wt)
+      return reply_err(
+          c, "WRONGTYPE Operation against a key holding the wrong kind of value");
+    double lo = -1.7976931348623157e308, hi = 1.7976931348623157e308;
+    int loex = 0, hiex = 0;
+    for (int side = 0; side < 2; side++) {
+      const char* b = side ? argv[3].p : argv[2].p;
+      size_t bl = side ? argv[3].len : argv[2].len;
+      char* bb = (char*)malloc(bl + 2);
+      if (!bb)
+        return reply_err(c, "ERR out of memory");
+      size_t off = 0;
+      int excl = 0;
+      if (bl && b[0] == '(') {
+        excl = 1;
+        off = 1;
+      }
+      memcpy(bb + off, b + off, bl - off);
+      bb[bl - off] = '\0';
+      double bv;
+      if (strcmp(bb, "-inf") == 0)
+        bv = -1.7976931348623157e308;
+      else if (strcmp(bb, "+inf") == 0)
+        bv = 1.7976931348623157e308;
+      else {
+        char* e3 = NULL;
+        bv = strtod(bb, &e3);
+        if (!e3 || *e3 != '\0') {
+          free(bb);
+          return reply_err(c, "ERR min or max is not a float");
+        }
+      }
+      free(bb);
+      if (side)
+        hi = bv, hiex = excl;
+      else
+        lo = bv, loex = excl;
+    }
+    size_t nmatch = 0;
+    for (size_t i = 0; i < (z ? z->len : 0); i++) {
+      double sc = z->arr[i].score;
+      int in = loex ? (sc > lo) : (sc >= lo);
+      in = in && (hiex ? (sc < hi) : (sc <= hi));
+      if (in)
+        nmatch++;
+    }
+    if (iscount)
+      return reply_int(c, (int64_t)nmatch);
+    if (!z) {
+      char hdr[32];
+      int hn = snprintf(hdr, sizeof(hdr), "*0\r\n");
+      if (hn < 0 || wbuf_append(c, hdr, (size_t)hn) < 0)
+        return -1;
+      return 0;
+    }
+    long long s0 = 0, p0 = -1;
+    char sbuf[32], pbuf[32];
+    memcpy(sbuf, argv[2].p, argv[2].len);
+    sbuf[argv[2].len] = '\0';
+    memcpy(pbuf, argv[3].p, argv[3].len);
+    pbuf[argv[3].len] = '\0';
+    char* e4 = NULL;
+    s0 = strtoll(sbuf, &e4, 10);
+    if (!e4 || *e4 != '\0')
+      return reply_err(c, "ERR value is not an integer or out of range");
+    p0 = strtoll(pbuf, &e4, 10);
+    if (!e4 || *e4 != '\0')
+      return reply_err(c, "ERR value is not an integer or out of range");
+    long long n = (long long)z->len;
+    if (s0 < 0)
+      s0 += n;
+    if (p0 < 0)
+      p0 += n;
+    if (s0 < 0)
+      s0 = 0;
+    if (p0 >= n)
+      p0 = n - 1;
+    if (s0 > p0 || s0 >= n) {
+      char hdr[32];
+      int hn = snprintf(hdr, sizeof(hdr), "*0\r\n");
+      if (hn < 0 || wbuf_append(c, hdr, (size_t)hn) < 0)
+        return -1;
+      return 0;
+    }
+    long long outn = p0 - s0 + 1;
+    char hdr[32];
+    int hn = snprintf(hdr, sizeof(hdr), "*%lld\r\n", outn);
+    if (hn < 0 || wbuf_append(c, hdr, (size_t)hn) < 0)
+      return -1;
+    for (long long i = s0; i <= p0; i++) {
+      size_t idx = (size_t)(n - 1 - i); /* the reverse order */
+      if (reply_bulk(c, z->arr[idx].member, z->arr[idx].mlen) < 0)
+        return -1;
+    }
+    return 0;
+  }
+  if (cmd_eq(cmd, clen, "smove")) {
+    /* SMOVE source destination member */
+    if (argc != 4)
+      return reply_err(c, "ERR wrong number of arguments for 'smove' command");
+    int wt = 0;
+    int in = ar_set_sismember(core, argv[1].p, argv[1].len, argv[3].p,
+                              argv[3].len, &wt);
+    if (wt)
+      return reply_err(
+          c, "WRONGTYPE Operation against a key holding the wrong kind of value");
+    if (!in)
+      return reply_int(c, 0);
+    ar_set_srem(core, argv[1].p, argv[1].len, 1, &argv[3].p, &argv[3].len, &wt);
+    ar_set_sadd(core, argv[2].p, argv[2].len, 1, &argv[3].p, &argv[3].len, &wt);
+    if (wt)
+      return reply_err(
+          c, "WRONGTYPE Operation against a key holding the wrong kind of value");
+    core->ops++;
+    repl_propagate(core, argv, argc);
+    return reply_int(c, 1);
+  }
+  if (cmd_eq(cmd, clen, "touch")) {
+    /* TOUCH key — 1 when the key exists. */
+    if (argc < 2)
+      return reply_err(c, "ERR wrong number of arguments for 'touch' command");
+    int n = 0;
+    for (int i = 1; i < argc; i++) {
+      if (ar_exists_bin(core, argv[i].p, argv[i].len))
+        n++;
+    }
+    core->ops++;
+    return reply_int(c, n);
+  }
+  if (cmd_eq(cmd, clen, "copy")) {
+    /* COPY source destination — only strings for now. */
+    if (argc != 3)
+      return reply_err(c, "ERR wrong number of arguments for 'copy' command");
+    const char* v = NULL;
+    size_t vl = 0;
+    int gr = get_ptr(core, argv[1].p, argv[1].len, &v, &vl);
+    if (gr < 0)
+      return reply_err(
+          c, "WRONGTYPE Operation against a key holding the wrong kind of value");
+    if (!gr)
+      return reply_int(c, 0);
+    ar_set_bin(core, argv[2].p, argv[2].len, v, vl);
+    core->ops++;
+    repl_propagate(core, argv, argc);
+    return reply_int(c, 1);
+  }
+  if (cmd_eq(cmd, clen, "expiretime") || cmd_eq(cmd, clen, "pexpiretime")) {
+    /* EXPIRETIME / PEXPIRETIME key — the absolute deadline. */
+    int ms = cmd_eq(cmd, clen, "pexpiretime");
+    if (argc != 2)
+      return reply_err(c, ms
+                              ? "ERR wrong number of arguments for 'pexpiretime' command"
+                              : "ERR wrong number of arguments for 'expiretime' command");
+    int64_t ttl = ms ? ar_pttl(core, argv[1].p, argv[1].len)
+                     : ar_ttl(core, argv[1].p, argv[1].len);
+    if (ttl == -2)
+      return reply_int(c, -2);
+    if (ttl == -1)
+      return reply_int(c, -1);
+    uint64_t now = ar_now_ms();
+    uint64_t at = now + (ms ? (uint64_t)ttl : (uint64_t)ttl * 1000);
+    if (!ms)
+      at = (at / 1000) * 1000; /* seconds */
+    return reply_int(c, (int64_t)at);
+  }
+
+  /* ---- list / hash / set / zset parity commands ---- */
+  if (cmd_eq(cmd, clen, "lpushx") || cmd_eq(cmd, clen, "rpushx")) {
+    /* LPUSHX / RPUSHX: push only when the list exists. */
+    int left = cmd_eq(cmd, clen, "lpushx");
+    if (argc != 3)
+      return reply_err(c, left
+                              ? "ERR wrong number of arguments for 'lpushx' command"
+                              : "ERR wrong number of arguments for 'rpushx' command");
+    int wt = 0;
+    int64_t have = ar_list_llen(core, argv[1].p, argv[1].len, &wt);
+    if (wt)
+      return reply_err(
+          c, "WRONGTYPE Operation against a key holding the wrong kind of value");
+    if (have <= 0)
+      return reply_int(c, 0);
+    int64_t n = ar_list_push(core, argv[1].p, argv[1].len, left, 1, &argv[2].p,
+                             &argv[2].len, &wt);
+    if (wt)
+      return reply_err(
+          c, "WRONGTYPE Operation against a key holding the wrong kind of value");
+    core->ops++;
+    repl_propagate(core, argv, argc);
+    return reply_int(c, n);
+  }
+  if (cmd_eq(cmd, clen, "linsert")) {
+    /* LINSERT key BEFORE|AFTER pivot element */
+    if (argc != 5)
+      return reply_err(c, "ERR wrong number of arguments for 'linsert' command");
+    int before;
+    if (cmd_eq(argv[2].p, argv[2].len, "before"))
+      before = 1;
+    else if (cmd_eq(argv[2].p, argv[2].len, "after"))
+      before = 0;
+    else
+      return reply_err(c, "ERR syntax error");
+    int wt = 0;
+    ArList* l = ar_list_get(core, argv[1].p, argv[1].len, &wt);
+    if (wt)
+      return reply_err(
+          c, "WRONGTYPE Operation against a key holding the wrong kind of value");
+    if (!l)
+      return reply_int(c, 0);
+    ArListNode* pivot = NULL;
+    for (ArListNode* n = l->head; n; n = n->next) {
+      if (n->vlen == argv[3].len && memcmp(n->val, argv[3].p, n->vlen) == 0) {
+        pivot = n;
+        break;
+      }
+    }
+    if (!pivot)
+      return reply_int(c, -1);
+    ArListNode* node = (ArListNode*)calloc(1, sizeof(ArListNode));
+    if (!node)
+      return reply_err(c, "ERR out of memory");
+    node->val = (char*)malloc(argv[4].len ? argv[4].len : 1);
+    if (!node->val) {
+      free(node);
+      return reply_err(c, "ERR out of memory");
+    }
+    memcpy(node->val, argv[4].p, argv[4].len);
+    node->vlen = argv[4].len;
+    if (before) {
+      node->next = pivot;
+      node->prev = pivot->prev;
+      if (pivot->prev)
+        pivot->prev->next = node;
+      else
+        l->head = node;
+      pivot->prev = node;
+    } else {
+      node->prev = pivot;
+      node->next = pivot->next;
+      if (pivot->next)
+        pivot->next->prev = node;
+      else
+        l->tail = node;
+      pivot->next = node;
+    }
+    l->len++;
+    core->ops++;
+    repl_propagate(core, argv, argc);
+    return reply_int(c, (int64_t)l->len);
+  }
+  if (cmd_eq(cmd, clen, "lset")) {
+    /* LSET key index element */
+    if (argc != 4)
+      return reply_err(c, "ERR wrong number of arguments for 'lset' command");
+    char nbuf[32];
+    if (argv[2].len == 0 || argv[2].len >= sizeof(nbuf))
+      return reply_err(c, "ERR value is not an integer or out of range");
+    memcpy(nbuf, argv[2].p, argv[2].len);
+    nbuf[argv[2].len] = '\0';
+    char* e2 = NULL;
+    long long idx = strtoll(nbuf, &e2, 10);
+    if (!e2 || *e2 != '\0')
+      return reply_err(c, "ERR value is not an integer or out of range");
+    int wt = 0;
+    ArList* l = ar_list_get(core, argv[1].p, argv[1].len, &wt);
+    if (wt)
+      return reply_err(
+          c, "WRONGTYPE Operation against a key holding the wrong kind of value");
+    if (!l)
+      return reply_err(c, "ERR no such key");
+    if (idx < 0)
+      idx += (long long)l->len;
+    if (idx < 0 || idx >= (long long)l->len)
+      return reply_err(c, "ERR index out of range");
+    ArListNode* n = l->head;
+    for (long long i = 0; i < idx && n; i++)
+      n = n->next;
+    if (!n)
+      return reply_err(c, "ERR index out of range");
+    char* nv = (char*)malloc(argv[3].len ? argv[3].len : 1);
+    if (!nv)
+      return reply_err(c, "ERR out of memory");
+    memcpy(nv, argv[3].p, argv[3].len);
+    size_t nlen = argv[3].len;
+    free(n->val);
+    n->val = nv;
+    n->vlen = nlen;
+    core->ops++;
+    repl_propagate(core, argv, argc);
+    return reply_ok(c);
+  }
+  if (cmd_eq(cmd, clen, "lpos")) {
+    /* LPOS key element [RANK r] [COUNT c [MAXLEN m]] */
+    if (argc < 3)
+      return reply_err(c, "ERR wrong number of arguments for 'lpos' command");
+    long long rank = 1, count = 0, maxlen = 0;
+    for (int i = 3; i < argc;) {
+      char* e3 = NULL;
+      if (cmd_eq(argv[i].p, argv[i].len, "rank") && i + 1 < argc) {
+        rank = strtoll(argv[i + 1].p, &e3, 10);
+        i += 2;
+      } else if (cmd_eq(argv[i].p, argv[i].len, "count") && i + 1 < argc) {
+        count = strtoll(argv[i + 1].p, &e3, 10);
+        i += 2;
+      } else if (cmd_eq(argv[i].p, argv[i].len, "maxlen") && i + 1 < argc) {
+        maxlen = strtoll(argv[i + 1].p, &e3, 10);
+        i += 2;
+      } else {
+        return reply_err(c, "ERR syntax error");
+      }
+    }
+    int wt = 0;
+    ArList* l = ar_list_get(core, argv[1].p, argv[1].len, &wt);
+    if (wt)
+      return reply_err(
+          c, "WRONGTYPE Operation against a key holding the wrong kind of value");
+    if (!l)
+      return reply_null_bulk(c);
+    long long hits[256];
+    long long nh = 0;
+    long long i = 0;
+    for (ArListNode* n = l->head; n && nh < 256; n = n->next, i++) {
+      if (n->vlen == argv[2].len && memcmp(n->val, argv[2].p, n->vlen) == 0)
+        hits[nh++] = i;
+    }
+    if (nh == 0)
+      return reply_null_bulk(c);
+    if (rank < 0)
+      rank += nh + 1;
+    if (rank < 1)
+      return reply_null_bulk(c);
+    if (rank > nh)
+      return reply_null_bulk(c);
+    long long start = rank - 1;
+    if (count > 0) {
+      long long n = nh - start;
+      if (n > count)
+        n = count;
+      if (maxlen > 0 && n > maxlen)
+        n = maxlen;
+      char hdr[32];
+      int hn = snprintf(hdr, sizeof(hdr), "*%lld\r\n", n);
+      if (hn < 0 || wbuf_append(c, hdr, (size_t)hn) < 0)
+        return -1;
+      for (long long k = 0; k < n; k++) {
+        char ibuf[32];
+        int in = snprintf(ibuf, sizeof(ibuf), "%lld", hits[start + k]);
+        if (in < 0 || reply_bulk(c, ibuf, (size_t)in) < 0)
+          return -1;
+      }
+      return 0;
+    }
+    return reply_int(c, hits[start]);
+  }
+  if (cmd_eq(cmd, clen, "hsetnx")) {
+    /* HSETNX key field value */
+    if (argc != 4)
+      return reply_err(c, "ERR wrong number of arguments for 'hsetnx' command");
+    int wt = 0;
+    int ex = ar_hash_hexists(core, argv[1].p, argv[1].len, argv[2].p,
+                             argv[2].len, &wt);
+    if (wt)
+      return reply_err(
+          c, "WRONGTYPE Operation against a key holding the wrong kind of value");
+    if (ex)
+      return reply_int(c, 0);
+    ar_hash_hset(core, argv[1].p, argv[1].len, 1, &argv[2].p, &argv[2].len,
+                 &argv[3].p, &argv[3].len, &wt);
+    if (wt)
+      return reply_err(
+          c, "WRONGTYPE Operation against a key holding the wrong kind of value");
+    core->ops++;
+    repl_propagate(core, argv, argc);
+    return reply_int(c, 1);
+  }
+  if (cmd_eq(cmd, clen, "hstrlen")) {
+    /* HSTRLEN key field */
+    if (argc != 3)
+      return reply_err(c, "ERR wrong number of arguments for 'hstrlen' command");
+    int wt = 0;
+    size_t vl = 0;
+    char* v = ar_hash_hget(core, argv[1].p, argv[1].len, argv[2].p, argv[2].len,
+                           &vl, &wt);
+    if (wt)
+      return reply_err(
+          c, "WRONGTYPE Operation against a key holding the wrong kind of value");
+    if (!v)
+      return reply_int(c, 0);
+    free(v);
+    return reply_int(c, (int64_t)vl);
+  }
+  if (cmd_eq(cmd, clen, "hincrbyfloat")) {
+    /* HINCRBYFLOAT key field delta */
+    if (argc != 4)
+      return reply_err(c, "ERR wrong number of arguments for 'hincrbyfloat' command");
+    char dbuf[64];
+    if (argv[3].len == 0 || argv[3].len >= sizeof(dbuf))
+      return reply_err(c, "ERR value is not a valid float");
+    memcpy(dbuf, argv[3].p, argv[3].len);
+    dbuf[argv[3].len] = '\0';
+    char* endp = NULL;
+    double delta = strtod(dbuf, &endp);
+    if (!endp || *endp != '\0')
+      return reply_err(c, "ERR value is not a valid float");
+    int wt = 0;
+    size_t vl = 0;
+    char* v = ar_hash_hget(core, argv[1].p, argv[1].len, argv[2].p, argv[2].len,
+                           &vl, &wt);
+    if (wt)
+      return reply_err(
+          c, "WRONGTYPE Operation against a key holding the wrong kind of value");
+    double cur = 0;
+    if (v) {
+      char vbuf[64];
+      if (vl == 0 || vl >= sizeof(vbuf)) {
+        free(v);
+        return reply_err(c, "ERR value is not a valid float");
+      }
+      memcpy(vbuf, v, vl);
+      vbuf[vl] = '\0';
+      char* e2 = NULL;
+      cur = strtod(vbuf, &e2);
+      free(v);
+      if (!e2 || *e2 != '\0')
+        return reply_err(c, "ERR value is not a valid float");
+    }
+    double nv = cur + delta;
+    if (nv != nv || nv > 1.7976931348623157e308 || nv < -1.7976931348623157e308)
+      return reply_err(c, "ERR increment would produce NaN or Infinity");
+    char out[64];
+    int n = snprintf(out, sizeof(out), "%.17g", nv);
+    if (strchr(out, '.')) {
+      char* p = out + n - 1;
+      while (*p == '0') {
+        p--;
+        n--;
+      }
+      if (*p == '.')
+        n--;
+    }
+    size_t outlen = (size_t)n;
+    const char* outp = out;
+    ar_hash_hset(core, argv[1].p, argv[1].len, 1, &argv[2].p, &argv[2].len, &outp,
+                 &outlen, &wt);
+    if (wt)
+      return reply_err(
+          c, "WRONGTYPE Operation against a key holding the wrong kind of value");
+    core->ops++;
+    repl_propagate(core, argv, argc);
+    return reply_bulk(c, out, (size_t)n);
+  }
+
   /* ---- P3.16b LIST ---- */
   if (cmd_eq(cmd, clen, "lpush") || cmd_eq(cmd, clen, "rpush")) {
     if (argc < 3)
@@ -3063,11 +4520,75 @@ static int dispatch(ArCore* core, ArConn* c, Arg* argv, int argc) {
     return reply_int(c, len);
   }
   if (cmd_eq(cmd, clen, "lpop") || cmd_eq(cmd, clen, "rpop")) {
-    if (argc != 2)
-      return reply_err(c, cmd_eq(cmd, clen, "lpop")
+    int left = cmd_eq(cmd, clen, "lpop");
+    if (argc < 2 || argc > 3)
+      return reply_err(c, left
                               ? "ERR wrong number of arguments for 'lpop' command"
                               : "ERR wrong number of arguments for 'rpop' command");
-    int left = cmd_eq(cmd, clen, "lpop");
+    if (argc == 3) {
+      /* LPOP key count / RPOP key count — an array of the popped elements;
+       * a missing key answers with a null array. */
+      char nbuf[32];
+      if (argv[2].len == 0 || argv[2].len >= sizeof(nbuf))
+        return reply_err(c, "ERR value is not an integer or out of range");
+      memcpy(nbuf, argv[2].p, argv[2].len);
+      nbuf[argv[2].len] = '\0';
+      char* e2 = NULL;
+      long long cv = strtoll(nbuf, &e2, 10);
+      if (!e2 || *e2 != '\0')
+        return reply_err(c, "ERR value is not an integer or out of range");
+      if (cv < 0)
+        return reply_err(c, "ERR value is out of range, must be positive");
+      int wt = 0;
+      int64_t have = ar_list_llen(core, argv[1].p, argv[1].len, &wt);
+      if (wt)
+        return reply_err(
+            c, "WRONGTYPE Operation against a key holding the wrong kind of value");
+      if (have <= 0)
+        return reply_null_array(c);
+      long long take = cv < have ? cv : have;
+      char** vals = (char**)calloc((size_t)take, sizeof(char*));
+      size_t* vlens = (size_t*)calloc((size_t)take, sizeof(size_t));
+      if (!vals || !vlens) {
+        free(vals);
+        free(vlens);
+        return reply_err(c, "ERR out of memory");
+      }
+      long long got = 0;
+      for (long long i = 0; i < take; ++i) {
+        size_t ol = 0;
+        int wt2 = 0;
+        char* v = ar_list_pop(core, argv[1].p, argv[1].len, left, &ol, &wt2);
+        if (!v)
+          break;
+        vals[got] = v;
+        vlens[got] = ol;
+        got++;
+      }
+      char hdr[32];
+      int hn = snprintf(hdr, sizeof(hdr), "*%lld\r\n", got);
+      if (hn < 0 || wbuf_append(c, hdr, (size_t)hn) < 0) {
+        for (long long i = 0; i < got; ++i)
+          free(vals[i]);
+        free(vals);
+        free(vlens);
+        return -1;
+      }
+      for (long long i = 0; i < got; ++i) {
+        int rc = reply_bulk(c, vals[i], vlens[i]);
+        free(vals[i]);
+        if (rc < 0) {
+          free(vals);
+          free(vlens);
+          return -1;
+        }
+      }
+      free(vals);
+      free(vlens);
+      core->ops++;
+      repl_propagate(core, argv, argc);
+      return 0;
+    }
     int wt = 0;
     size_t ol = 0;
     char* v = ar_list_pop(core, argv[1].p, argv[1].len, left, &ol, &wt);
