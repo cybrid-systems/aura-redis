@@ -245,3 +245,54 @@ answers like redis for the commands it implements.
 engine 3.6x *slower* (300k iterations: 2.2 s vs 7.9 s). In Aura the native
 primitives win over an interpreted loop; the way to speed the engine up is
 to make fewer calls, not to hand-roll the primitives.
+
+### Iteration — the pure-Aura engine reaches Redis parity (2026-12-03)
+
+The command sweep (`tests/test_command_sweep.py`) compares every reply with
+stock redis. The pure-Aura engine now answers **75 of the 75 comparable
+cases byte for byte like redis**; the four it does not implement need
+features the runtime does not offer (BLPOP and BRPOP need a blocking wait,
+DUMP and OBJECT need the RDB encoding).
+
+What the work turned up, all of it silent-wrong-answer rather than a crash:
+
+- `while` takes a condition and a body. A third argument is evaluated
+  *before* the loop, so a misplaced paren made SDIFF answer with an empty
+  set. Reported upstream:
+  <https://github.com/cybrid-systems/aura/issues/5731>
+- A definition nested inside another form parses, but its name stays
+  local, so the caller sees an unbound variable. The paren checker in
+  `scripts/check-aura-parens.py` reports both, and it runs in CI.
+- `0` is a truthy value in Aura, so `(not (store-list-len ...))` is false
+  for an empty list.
+- A parameter cannot be `set!` — the database index has to live in a
+  `let`.
+
+**The memory leak in a fiber is worse with concurrency.** Soaking the
+engine (`tests/test_prod_aura_soak.py`, every reply verified):
+
+| clients | commands | RSS growth |
+|---|---|---|
+| 1 | 3,000 | +2.7 MB |
+| 2 | 600 | +5 MB |
+| 5 | 1,500 | +149 MB |
+| 20 | 6,000 | +564 MB |
+
+One client leaks 0.9 kB per command, five or more concurrent fibers leak
+about 95 kB per command: with more than one client the fibers hand the
+worker back and forth, and the growth follows the fiber switches rather
+than the work. Written up on
+<https://github.com/cybrid-systems/aura/issues/5729>.
+
+**Benchmark after the parity work** (20k SET+GET, 50 clients):
+
+| server | SET rps | GET rps |
+|---|---|---|
+| redis 8.0.2 | 289,855 | 377,358 |
+| aura-redis native C plane | 357,142 | 357,142 |
+| aura-redis pure-Aura engine | 2,053 | 2,516 |
+
+The pure-Aura engine is the showcase path, not the production path: the
+C plane is 170x faster and does not leak. The engine's remaining gap is
+the interpreter — the profile puts almost half of its time in the
+runtime's locked string heap (see the comment on #5729).
