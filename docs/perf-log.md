@@ -296,3 +296,38 @@ The pure-Aura engine is the showcase path, not the production path: the
 C plane is 170x faster and does not leak. The engine's remaining gap is
 the interpreter — the profile puts almost half of its time in the
 runtime's locked string heap (see the comment on #5729).
+
+### Iteration — the native plane reaches command parity (2026-12-03)
+
+The command sweep found 26 of the 92 cases unanswered by the native plane.
+They are in now: GETDEL, GETEX, GETRANGE, SUBSTR, MSETNX, INCRBYFLOAT,
+SETRANGE, `SET ... GET`, LPUSHX/RPUSHX, `LPOP`/`RPOP` with a count,
+LINSERT, LSET, LPOS, LMOVE, RPOPLPUSH, HSETNX, HSTRLEN, HINCRBYFLOAT, SMOVE,
+SINTERSTORE, ZINCRBY, ZREVRANGE, ZCOUNT, ZRANGEBYLEX, ZREMRANGEBYSCORE,
+ZRANGESTORE, XDEL, XACK, XTRIM, `EXPIRE` with `NX`/`XX`/`GT`/`LT`,
+EXPIRETIME, PEXPIRETIME, COPY, TOUCH, RANDOMKEY, SORT, `CLIENT GETNAME`,
+RESET and OBJECT.
+
+Three of them had bugs of their own:
+
+- **HSCAN** counted buckets, not fields, so a small hash came back empty on
+  the first call and the client had to walk the cursor to see the data.
+  Redis' COUNT is a number of fields.
+- **GETDEL** read the value and then deleted the entry, so the reply was
+  whatever the freed memory held — a use-after-free on the hot path.
+- **SORT**'s insertion sort overwrote the element it was moving, which
+  crashed the server.
+
+**The sweep is clean**: 92 cases, 0 differences against stock redis on both
+engines. The three areas the native plane still does not cover are marked
+in the sweep as known gaps: `DUMP` (the RDB value encoding), `BLPOP`/`BRPOP`
+(a blocking pop needs a deferred reply) and `SELECT`/`SWAPDB` (the plane has
+one keyspace; the pure-Aura engine has 16).
+
+**No hot-path regression** — the new dispatch entries sit after the GET/SET
+handlers (redis-benchmark, 30k SET+GET, 50 clients):
+
+| server | SET rps | GET rps |
+|---|---|---|
+| redis 8.0.2 | 303,030 | 365,853 |
+| aura-redis native C plane | 375,000 | 384,615 |

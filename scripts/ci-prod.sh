@@ -36,6 +36,9 @@ echo "=== ci-prod: Aura pure-engine store suites ==="
 echo "=== ci-prod: RESP protocol differential ==="
 ./scripts/run-protocol-diff.sh
 
+echo "=== ci-prod: command parity sweep ==="
+./scripts/run-command-sweep.sh
+
 run P0.1 tests/test_prod_protocol.py
 run P0.2 tests/test_prod_memory.py
 run P0.3 tests/test_prod_ttl.py
