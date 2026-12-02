@@ -182,26 +182,42 @@ Run: `python3 scripts/bench.py --port 16379 -n 300 --pipeline 30`
 
 ## Command coverage / 命令覆盖
 
+The table lists the **pure-Aura engine** (`AURA_REDIS_ENGINE=aura`,
+`src/redis/commands.aura`) — 93 commands. The native C plane
+(`native/src/ar_server.c`) has its own contract, wider in the server
+commands: [`docs/commands.md`](docs/commands.md).
+
 | Command | Status | Notes |
 |---------|--------|-------|
-| PING | ✅ | optional message → bulk reply |
-| ECHO | ✅ | |
-| GET / SET | ✅ | SET supports optional `EX` / `PX` / `NX` / `XX` |
-| SETEX / PSETEX | ✅ | |
-| MGET / MSET | ✅ | |
-| APPEND / STRLEN / GETSET | ✅ | |
-| DEL / UNLINK / EXISTS | ✅ | multi-key; UNLINK ≡ DEL |
-| INCR / DECR | ✅ | integer strings |
-| KEYS | ✅ | `*` and prefix `foo*` |
-| DBSIZE | ✅ | |
-| INFO | ✅ | simple bulk: version, keys, uptime |
-| RENAME / RENAMENX | ✅ | |
-| FLUSHDB | ✅ | |
-| TYPE | ✅ | `string` / `list` / `hash` / `none` |
-| TTL / EXPIRE | ✅ | lazy expiry on access |
-| QUIT | ✅ | |
-| LPUSH / RPUSH / LPOP / RPOP / LLEN | ✅ | |
-| HSET / HGET / HDEL / HGETALL | ✅ | |
+| PING / ECHO | ✅ | PING with a message → bulk reply |
+| GET / SET | ✅ | SET: `EX` / `PX` / `NX` / `XX` / `KEEPTTL` / `GET` |
+| SETEX / PSETEX / SETNX / MSET / MSETNX / GETSET | ✅ | |
+| GETDEL / GETEX | ✅ | GETEX: `EX` / `PX` / `PERSIST` |
+| SETRANGE / GETRANGE / SUBSTR | ✅ | NUL padding, negative indexes |
+| APPEND / STRLEN / INCRBYFLOAT | ✅ | |
+| DEL / UNLINK / EXISTS / COPY | ✅ | multi-key |
+| INCR / DECR / INCRBY / DECRBY | ✅ | integer strings |
+| KEYS / DBSIZE / RANDOMKEY / TYPE | ✅ | KEYS: `*` and prefix `foo*` |
+| INFO / TIME / CLIENT / COMMAND | ✅ | CLIENT SETNAME/GETNAME/ID; COMMAND COUNT |
+| RENAME / RENAMENX / TOUCH | ✅ | |
+| FLUSHDB / FLUSHALL | ✅ | |
+| TTL / PTTL / EXPIRE / PEXPIRE / EXPIRETIME / PEXPIRETIME / PERSIST | ✅ | lazy expiry; EXPIRE takes `NX`/`XX`/`GT`/`LT` |
+| QUIT / RESET | ✅ | RESET drops the connection state |
+| LPUSH / RPUSH / LPUSHX / RPUSHX | ✅ | |
+| LPOP / RPOP | ✅ | with an optional count |
+| LLEN / LINDEX / LRANGE / LREM / LINSERT / LSET / LPOS / LTRIM | ✅ | |
+| LMOVE / RPOPLPUSH | ✅ | |
+| HSET / HGET / HDEL / HGETALL / HLEN / HSCAN / HINCRBY | ✅ | HSCAN: cursor + flat pairs |
+| SADD / SREM / SCARD / SISMEMBER / SMEMBERS / SPOP / SSCAN | ✅ | |
+| ZADD / ZSCORE / ZREM / ZCARD / ZINCRBY / ZCOUNT | ✅ | |
+| ZRANGE / ZREVRANGE / ZRANGEBYSCORE / ZSCAN / ZPOPMIN / ZPOPMAX | ✅ | ZRANGEBYSCORE: `WITHSCORES`, `LIMIT` |
+| XADD / XLEN / XRANGE / XREAD / XDEL | ✅ | |
+
+The two engines are compared byte for byte against a stock redis by
+[`tests/test_command_sweep.py`](tests/test_command_sweep.py) and
+[`tests/test_conformance_diff.py`](tests/test_conformance_diff.py); the
+RESP framing itself by
+[`tests/test_protocol_diff.py`](tests/test_protocol_diff.py).
 
 ---
 
