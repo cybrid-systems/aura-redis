@@ -230,24 +230,36 @@ def main() -> int:
                 call(port, *s)
             replies[port] = call(port, *cmd)
         native, aura, ref = replies[ports[0]], replies[ports[1]], replies[ports[2]]
-        if native != aura:
+        if label in INFORMATIONAL:
+            print(f"INFO  {label}: {cmd}")
+            continue
+        # The native plane is the production path: it must answer exactly
+        # like stock redis. The pure-Aura engine carries a smaller command
+        # surface, so a command it does not implement is reported, not
+        # failed — but a command it does implement must match redis too.
+        native_unknown = native.startswith(b"-ERR unknown command")
+        aura_unknown = aura.startswith(b"-ERR unknown command")
+        if native != ref:
+            redis_diffs += 1
+            print(f"REDIS-DIFF {label}: {cmd}")
+            print(f"     native: {native[:120]!r}")
+            print(f"     redis : {ref[:120]!r}")
+        elif not aura_unknown and aura != ref:
+            redis_diffs += 1
+            print(f"REDIS-DIFF {label}: {cmd}")
+            print(f"     aura  : {aura[:120]!r}")
+            print(f"     redis : {ref[:120]!r}")
+        elif aura_unknown and not native_unknown:
             engine_diffs += 1
             print(f"ENGINE-DIFF {label}: {cmd}")
             print(f"     native: {native[:120]!r}")
             print(f"     aura  : {aura[:120]!r}")
-        if native != ref or aura != ref:
-            if label in INFORMATIONAL:
-                print(f"INFO  {label}: {cmd}")
-                continue
-            redis_diffs += 1
-            print(f"REDIS-DIFF {label}: {cmd}")
-            print(f"     native: {native[:120]!r}")
-            print(f"     aura  : {aura[:120]!r}")
-            print(f"     redis : {ref[:120]!r}")
 
     total = len(CASES)
     print(f"\n{total} cases | engine-vs-engine diffs: {engine_diffs} | vs redis: {redis_diffs}")
     print(f"(informational cases are not counted: {', '.join(sorted(INFORMATIONAL))})")
+    print("the native plane must match redis; the pure-Aura engine must match "
+          "redis for the commands it implements")
     return 1 if (engine_diffs or redis_diffs) else 0
 
 

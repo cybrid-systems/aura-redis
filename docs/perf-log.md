@@ -199,3 +199,49 @@ support, so redis-benchmark's opening inline `PING` was rejected and every run
 died with `ERR empty command`. Both engines now parse requests with Redis's
 exact grammar and error text — see `tests/test_protocol_diff.py` (27 cases,
 byte-identical to stock redis) and `scripts/run-protocol-diff.sh`.
+
+### Iteration — command parity sweep + the pure-Aura command surface (2026-12-03)
+
+`tests/test_command_sweep.py` replays 92 command cases — the same setup on
+every server — against stock redis and compares the raw reply bytes. It
+found 18 places where the two aura-redis engines disagreed with each other
+and 76 where they differed from redis.
+
+The pure-Aura engine gained the missing commands (strings: GETDEL, GETEX,
+SETRANGE, GETRANGE, SUBSTR, INCRBYFLOAT, MSETNX, SET ... KEEPTTL/GET;
+lists: LPUSHX, RPUSHX, LPOP/RPOP with a count, LREM, LINSERT, LSET, LPOS,
+LMOVE, RPOPLPUSH, LTRIM; expiry: EXPIRE NX|XX|GT|LT, PEXPIRE, PTTL;
+hash/zset: HSCAN, ZRANGEBYSCORE; server: TIME, CLIENT SETNAME/GETNAME/ID,
+COMMAND COUNT). Where it implements a command it now answers byte for byte
+like redis.
+
+`scripts/run-command-sweep.sh` runs the sweep in CI; the gate is that the
+native plane answers exactly like redis and that the pure-Aura engine
+answers like redis for the commands it implements.
+
+**redis-benchmark after the command work** (20k SET+GET, 50 clients):
+
+| server | SET rps | GET rps |
+|---|---|---|
+| redis 8.0.2 | 289,855 | 377,358 |
+| aura-redis native C plane | 357,142 | 357,142 |
+| aura-redis pure-Aura engine | 2,053 | 2,516 |
+
+**Two more runtime findings, both reported upstream:**
+
+- `try` / `catch` (or `guard`) around a blocking `tcp-recv` inside a fiber
+  kills the connection: the peer gets a TCP reset, the server sees no error
+  and the catch clause never runs. The same handler around pure
+  computation is fine. The server therefore keeps blocking I/O outside the
+  handler and guards only the parse and the dispatch.
+  <https://github.com/cybrid-systems/aura/issues/5730>
+- The fiber memory leak (issue #5729 above) also shows up as a hang: an
+  error inside a command killed the client fiber without closing the
+  socket, so the client waited forever. The server now catches an error in
+  the parse or the dispatch and answers with an error instead.
+
+**A negative result worth keeping:** replacing the native `substring` +
+`string->number` length parse with an interpreted digit scan made the
+engine 3.6x *slower* (300k iterations: 2.2 s vs 7.9 s). In Aura the native
+primitives win over an interpreted loop; the way to speed the engine up is
+to make fewer calls, not to hand-roll the primitives.
