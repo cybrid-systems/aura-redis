@@ -154,16 +154,21 @@ class _Reconnect(Exception):
     pass
 
 
-def test_inline_rejected(sock: socket.socket) -> None:
-    sock.sendall(b"PING\r\n")
-    buf = bytearray()
-    try:
-        v = recv_one(sock, buf, timeout=2.0)
-        assert isinstance(v, Exception)
-        print("inline rejected OK", v)
-    except (ConnectionError, OSError, TimeoutError):
-        print("inline rejected → close OK")
-    raise _Reconnect()
+def test_inline_commands(sock: socket.socket) -> None:
+    # Redis accepts inline (telnet-style) commands; redis-benchmark's
+    # PING_INLINE probe needs it, and rejecting it kills the whole run.
+    assert call_raw(sock, b"PING\r\n") == "PONG"
+    assert call_raw(sock, b"PING\n") == "PONG"
+    assert call_raw(sock, b"  PING  \r\n") == "PONG"
+    assert call_raw(sock, b"SET ik iv\r\n") == "OK"
+    assert call_raw(sock, b"GET ik\r\n") == "iv"
+    # Quoted words keep their spaces and lose the quotes.
+    assert call_raw(sock, b'SET "k 1" v\r\n') == "OK"
+    assert call_raw(sock, b'GET "k 1"\r\n') == "v"
+    # A blank inline line draws no reply at all (Redis ignores it).
+    sock.sendall(b"\r\n")
+    assert call(sock, "PING") == "PONG"
+    print("inline commands OK")
 
 
 def test_oversize_array(sock: socket.socket) -> None:
@@ -205,7 +210,8 @@ def main() -> int:
         test_large_value(s)
         test_partial_reads(s)
         test_deny_plugin(s)
-        for fn in (test_null_bulk_argv_rejected, test_inline_rejected, test_oversize_array):
+        test_inline_commands(s)
+        for fn in (test_null_bulk_argv_rejected, test_oversize_array):
             try:
                 fn(s)
             except _Reconnect:

@@ -153,6 +153,12 @@ typedef struct ArConn {
   char name[64];
   uint64_t ctime_ms;
   char last_cmd[48];
+  /* Inline-command scratch: unquoted args are copied here so quoted args
+   * with escapes can be unescaped in place. Offsets are recorded while
+   * parsing and resolved to pointers after the last grow. */
+  char* ibuf;
+  size_t ibuf_len;
+  size_t ibuf_cap;
 } ArConn;
 
 struct ArCore {

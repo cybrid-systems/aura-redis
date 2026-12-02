@@ -100,6 +100,7 @@ static void conn_reset(ArCore* core, ArConn* c) {
   c->name[0] = '\0';
   c->ctime_ms = 0;
   c->last_cmd[0] = '\0';
+  c->ibuf_len = 0;
 }
 
 static ArConn* conn_alloc(ArCore* core, int fd) {
@@ -610,15 +611,151 @@ static int parse_bulk(const char* buf, size_t len, size_t pos, Arg* out,
   return (int)(*next - pos);
 }
 
+/* --- Inline commands (Redis-compatible) ---
+ * "PING\r\n" / "SET key value\r\n" — the telnet-style protocol Redis still
+ * accepts. redis-benchmark opens with an inline PING, and a server that
+ * rejects inline kills the whole benchmark run, not just that probe.
+ *
+ * Word splitting follows Redis: whitespace separates words, "..." and '...'
+ * quote a word, and \ escapes the next byte inside or outside quotes.
+ * Words are unescaped into the connection's ibuf scratch; argv entries point
+ * into it, so the caller must dispatch before the next inline parse. */
+#define AR_INLINE_MAX (64 * 1024)
+
+static int inline_put(ArConn* c, char ch) {
+  if (c->ibuf_len + 1 >= c->ibuf_cap) {
+    size_t ncap = c->ibuf_cap ? c->ibuf_cap * 2 : 256;
+    while (ncap <= c->ibuf_len + 1)
+      ncap *= 2;
+    char* p = (char*)realloc(c->ibuf, ncap);
+    if (!p)
+      return -1;
+    c->ibuf = p;
+    c->ibuf_cap = ncap;
+  }
+  c->ibuf[c->ibuf_len++] = ch;
+  return 0;
+}
+
+/* Parse one inline command. Returns consumed bytes (>= 0), 0 = incomplete,
+ * -1 = protocol error, -2 = unbalanced quotes, -3 = inline too big.
+ * argv[0..argc) point into c->ibuf. */
+static int parse_inline(ArConn* c, const char* buf, size_t len, size_t pos,
+                        Arg* argv, int* argc_out) {
+  size_t line_end = pos;
+  while (line_end < len && buf[line_end] != '\n')
+    line_end++;
+  if (line_end >= len) {
+    /* No terminator yet — wait for more bytes unless the line is absurd. */
+    if (len - pos > AR_INLINE_MAX)
+      return -3;
+    return 0;
+  }
+  size_t content_end = line_end;
+  if (content_end > pos && buf[content_end - 1] == '\r')
+    content_end--;
+
+  size_t starts[AR_MAX_ARGV];
+  int argc = 0;
+  int have_token = 0;
+  size_t token_start = 0;
+  char quote = 0;
+  int escaped = 0;
+  c->ibuf_len = 0;
+
+  for (size_t i = pos; i < content_end; i++) {
+    char ch = buf[i];
+    if (escaped) {
+      escaped = 0;
+      if (!have_token) {
+        token_start = c->ibuf_len;
+        have_token = 1;
+      }
+      if (inline_put(c, ch) < 0)
+        return -1;
+      continue;
+    }
+    if (quote) {
+      if (ch == '\\') {
+        escaped = 1;
+        continue;
+      }
+      if (ch == quote) {
+        quote = 0;
+        continue;
+      }
+      if (!have_token) {
+        token_start = c->ibuf_len;
+        have_token = 1;
+      }
+      if (inline_put(c, ch) < 0)
+        return -1;
+      continue;
+    }
+    if (ch == '\\') {
+      escaped = 1;
+      if (!have_token) {
+        token_start = c->ibuf_len;
+        have_token = 1;
+      }
+      continue;
+    }
+    if (ch == '"' || ch == '\'') {
+      quote = ch;
+      if (!have_token) {
+        token_start = c->ibuf_len;
+        have_token = 1;
+      }
+      continue;
+    }
+    if (ch == ' ' || ch == '\t') {
+      if (have_token) {
+        if (argc >= AR_MAX_ARGV)
+          return -1;
+        starts[argc++] = token_start;
+        if (inline_put(c, '\0') < 0)
+          return -1;
+        have_token = 0;
+      }
+      continue;
+    }
+    if (!have_token) {
+      token_start = c->ibuf_len;
+      have_token = 1;
+    }
+    if (inline_put(c, ch) < 0)
+      return -1;
+  }
+  if (escaped || quote) {
+    /* Redis: unbalanced quotes in request. */
+    return -2;
+  }
+  if (have_token) {
+    if (argc >= AR_MAX_ARGV)
+      return -1;
+    starts[argc++] = token_start;
+    if (inline_put(c, '\0') < 0)
+      return -1;
+  }
+  /* Resolve pointers now that ibuf has stopped growing. */
+  for (int a = 0; a < argc; a++) {
+    argv[a].p = c->ibuf + starts[a];
+    argv[a].len = (a + 1 < argc) ? (starts[a + 1] - starts[a] - 1)
+                                  : (c->ibuf_len - starts[a] - 1);
+  }
+  *argc_out = argc;
+  return (int)(line_end + 1 - pos);
+}
+
 /* Try parse one command array; fills argv[0..argc). Returns consumed bytes,
- * 0 incomplete, -1 error. */
-static int parse_command(const char* buf, size_t len, size_t pos, Arg* argv,
-                         int* argc_out) {
+ * 0 incomplete, -1 error, -2 unbalanced quotes. */
+static int parse_command(ArConn* c, const char* buf, size_t len, size_t pos,
+                         Arg* argv, int* argc_out, int* is_inline) {
   if (pos >= len)
     return 0;
   if (buf[pos] != '*') {
-    /* inline: rare; reject for now */
-    return -1;
+    *is_inline = 1;
+    return parse_inline(c, buf, len, pos, argv, argc_out);
   }
   size_t i = pos + 1;
   long n = 0;
@@ -3462,13 +3599,24 @@ static int process_reads(ArCore* core, ArConn* c) {
   size_t pos = 0;
   while (pos < c->rlen) {
     int argc = 0;
-    int consumed = parse_command(c->rbuf, c->rlen, pos, argv, &argc);
+    int is_inline = 0;
+    int consumed = parse_command(c, c->rbuf, c->rlen, pos, argv, &argc, &is_inline);
     if (consumed == 0)
       break;
     if (consumed < 0) {
-      reply_err(c, "ERR Protocol error");
+      if (consumed == -2)
+        reply_err(c, "ERR Protocol error: unbalanced quotes in request");
+      else if (consumed == -3)
+        reply_err(c, "ERR Protocol error: too big inline request");
+      else
+        reply_err(c, "ERR Protocol error");
       c->should_close = 1;
       break;
+    }
+    /* A blank inline line is ignored (Redis sends no reply). */
+    if (is_inline && argc == 0) {
+      pos += (size_t)consumed;
+      continue;
     }
     {
       uint64_t t0 = ar_now_us();

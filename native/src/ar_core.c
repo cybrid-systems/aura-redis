@@ -1056,6 +1056,10 @@ void ar_core_destroy(ArCore* core) {
     }
     free(core->cold_buckets);
   }
+  for (size_t i = 0; i < AR_MAX_CONN; i++) {
+    free(core->conns[i].ibuf);
+    core->conns[i].ibuf = NULL;
+  }
   free(core);
 }
 
