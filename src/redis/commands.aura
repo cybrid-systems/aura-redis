@@ -1210,6 +1210,57 @@
         ((cmd-eq? cmd "RESET")
          "+RESET\r\n")
 
+
+        ((cmd-eq? cmd "SDIFF")
+         (if (< nargs 2)
+           (resp-encode-error "ERR wrong number of arguments for 'sdiff' command")
+           (let ((ms (store-set-diff *redis-db* (args-from args 1)))
+                 (items (list)))
+             (while (lambda () (pair? ms)) (lambda ()
+               (set! items (cons (list "bulk" (car ms)) items))
+               (set! ms (cdr ms))))
+             (resp-encode-array (reverse items)))))
+
+        ((cmd-eq? cmd "SINTERSTORE")
+         (if (< nargs 3)
+           (resp-encode-error "ERR wrong number of arguments for 'sinterstore' command")
+           (resp-encode-int
+             (store-set-inter-store *redis-db* (arg-at args 1) (args-from args 2)))))
+
+        ((cmd-eq? cmd "ZSCAN")
+         (if (< nargs 3)
+           (resp-encode-error "ERR wrong number of arguments for 'zscan' command")
+           (let ((r (store-zscan *redis-db* (arg-at args 1)))
+                 (items (list))
+                 (ms (car (cdr r))))
+             (while (lambda () (pair? ms)) (lambda ()
+               (set! items (cons (list "bulk" (car ms)) items))
+               (set! ms (cdr ms))))
+             (resp-encode-array
+               (cons (list "bulk" (car r))
+                     (cons (list "array" (reverse items)) (list)))))))
+
+        ((cmd-eq? cmd "RANDOMKEY")
+         (if (= nargs 1)
+           (let ((k (store-random-key *redis-db*)))
+             (resp-encode (if k (list "bulk" k) (list "null"))))
+           (resp-encode-error "ERR wrong number of arguments for 'randomkey' command")))
+
+        ((cmd-eq? cmd "COPY")
+         (if (< nargs 3)
+           (resp-encode-error "ERR wrong number of arguments for 'copy' command")
+           (resp-encode-int (store-copy *redis-db* (arg-at args 1) (arg-at args 2)))))
+
+        ((cmd-eq? cmd "ZREMRANGEBYSCORE")
+         (if (< nargs 4)
+           (resp-encode-error "ERR wrong number of arguments for 'zremrangebyscore' command")
+           (let ((lo (parse-score-bound (arg-at args 2)))
+                 (hi (parse-score-bound (arg-at args 3))))
+             (if (or (not lo) (not hi))
+               (resp-encode-error "ERR min or max is not a float")
+               (resp-encode-int
+                 (store-zremrangebyscore *redis-db* (arg-at args 1) lo hi))))))
+
         (else
          ; Redis: ERR unknown command 'foo', with args beginning with: 'a' 'b'
          (let ((msg (string-append "ERR unknown command '" (car args)

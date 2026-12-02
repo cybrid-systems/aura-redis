@@ -196,6 +196,8 @@ INFORMATIONAL = {
     # the popped member is random
     "spop count",
     "srandmember",
+    # a set has no defined order
+    "sdiff",
     "client id",
     "command count",
     "command docs",

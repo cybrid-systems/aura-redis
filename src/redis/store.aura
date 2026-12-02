@@ -13,7 +13,13 @@
 ; TTL is lazy per-key: hot-path ops call store-touch! (drop that key only
 ; if expired). store-purge! remains for KEYS / DBSIZE / FLUSH-adjacent use.
 
-(export store-new
+(export store-random-key
+        store-copy
+        store-set-inter-store
+        store-zscan
+        store-zremrangebyscore
+        store-set-diff
+        store-new
         store-alive?
         store-touch!
         store-purge!
@@ -84,7 +90,8 @@
         store-exptime
         store-touch-count
         store-set-scan
-        store-stream-xdel)
+        store-stream-xdel
+        store-copy)
 
 (define (store-new)
   (hash))
@@ -1460,3 +1467,115 @@
                 (hash-set! db key e))
               #f)
             removed))))))
+
+; --- set / zset helpers for Redis parity ----------------------------------
+
+; SDIFF key key...: the members of the first set that are in none of the
+; others.
+(define (store-set-diff db keys)
+  (let ((first (store-smembers db (car keys)))
+        (rest (cdr keys)))
+    (let ((out (list))
+          (xs first))
+      (while (lambda () (pair? xs)) (lambda ()
+        (let ((m (car xs))
+              (found #f)
+              (ks rest))
+          (while (lambda () (and (pair? ks) (not found))) (lambda ()
+            (if (store-sismember db (car ks) m)
+              (set! found #t)
+              #f)
+            (set! ks (cdr ks))))
+          (if (not found)
+            (set! out (cons m out)))
+        (set! xs (cdr xs)))))
+      (reverse out))))
+
+; SINTERSTORE destination key...: the intersection into a new set.
+; Returns the number of members stored.
+(define (store-set-inter-store db dest keys)
+  (let ((members (store-smembers db (car keys)))
+        (out (list))
+        (xs members))
+    (while (lambda () (pair? xs)) (lambda ()
+      (let ((m (car xs))
+            (found #t)
+            (ks (cdr keys)))
+        (while (lambda () (and (pair? ks) found)) (lambda ()
+          (if (not (store-sismember db (car ks) m))
+            (set! found #f)
+            #f)
+          (set! ks (cdr ks))))
+        (if found
+          (set! out (cons m out))))
+      (set! xs (cdr xs))))
+    (store-del! db (list dest))
+    (let ((ms out))
+      (while (lambda () (pair? ms)) (lambda ()
+        (store-sadd! db dest (list (car ms)))
+        (set! ms (cdr ms)))))
+    (length out)))
+
+; ZSCAN key cursor: the cursor and the member/score pairs, flat like redis
+; ([member, score, member, score, ...]).
+(define (store-zscan db key)
+  (let ((e (store-touch! db key)))
+    (if (or (not e) (not (string=? (hash-ref e "t" "") "zset")))
+      (list "0" (list))
+      (let ((ms (store-zrangebyscore db key (list (- 1e308) #f) (list 1e308 #f) 0 0))
+            (out (list)))
+        (while (lambda () (pair? ms)) (lambda ()
+          ; cons the member first so the final reverse gives
+          ; [member, score, member, score, ...]
+          (set! out (cons (car (car ms)) out))
+          (set! out (cons (number->string (car (cdr (car ms)))) out))
+          (set! ms (cdr ms))))
+        (list "0" (reverse out))))))
+
+; RANDOMKEY: a key from the store, or #f when it is empty.
+(define (store-random-key db)
+  (let ((ks (store-keys db)))
+    (if (null? ks)
+      #f
+      (let ((i (modulo (current-time-ms) (length ks))))
+        (list-ref ks i)))))
+
+; COPY source destination: copy the value. Returns 1 or 0.
+(define (store-copy db src dst)
+  (let ((e (store-touch! db src)))
+    (if (not e)
+      0
+      (let ((t (hash-ref e "t" "")))
+        (cond
+          ((string=? t "string")
+           (store-set-string! db dst (hash-ref e "v" "") (hash-ref e "ex" 0))
+           1)
+          (else 0))))))
+
+; ZREMRANGEBYSCORE key min max: remove the members in the score range.
+; Returns the number removed.
+(define (store-zremrangebyscore db key min max)
+  (let ((ms (store-zrangebyscore db key min max 0 0))
+        (members (list))
+        (xs ms))
+    (while (lambda () (pair? xs)) (lambda ()
+      (set! members (cons (car (car xs)) members))
+      (set! xs (cdr xs))))
+    (if (null? members)
+      0
+      (let ((e (store-touch! db key))
+            (kept (list))
+            (sorted (hash-ref e "v" (list)))
+            (removed 0))
+        (while (lambda () (pair? sorted)) (lambda ()
+          (let ((m (car sorted)))
+            (if (member (car m) members)
+              (set! removed (+ removed 1))
+              (set! kept (cons m kept))))
+          (set! sorted (cdr sorted))))
+        (if (> removed 0)
+          (begin
+            (hash-set! e "v" (reverse kept))
+            (hash-set! db key e))
+          #f)
+        removed))))
