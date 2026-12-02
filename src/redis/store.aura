@@ -61,7 +61,24 @@
         store-persist!
         store-hash-len
         store-hash-incr!
-        store-list-index)
+        store-list-index
+        store-list-pushx!
+        store-list-pop-n!
+        store-list-remove!
+        store-list-insert!
+        store-list-set!
+        store-list-pos
+        store-list-move!
+        store-list-trim!
+        store-setrange!
+        store-getrange
+        store-incr-float!
+        store-msetnx!
+        store-pexpire!
+        store-pttl
+        store-expire-cond!
+        store-hash-scan
+        store-zrangebyscore)
 
 (define (store-new)
   (hash))
@@ -940,3 +957,411 @@
         (if (or (< i 0) (>= i n))
           #f
           (car (list-ref items i)))))))
+
+; --- commands added for Redis parity -------------------------------------
+
+; Rewrite a list entry from a plain list of elements (logical order).
+(define (store-list-write! db key e items)
+  (hash-set! e "L" items)
+  (hash-set! e "R" (list))
+  (hash-set! e "n" (length items))
+  (hash-set! db key e))
+
+; The first `n` elements of a list.
+(define (list-head xs n)
+  (if (<= n 0)
+    (list)
+    (cons (car xs) (list-head (cdr xs) (- n 1)))))
+
+; The elements of a list from index `i` on.
+(define (list-tail xs i)
+  (if (<= i 0)
+    xs
+    (list-tail (cdr xs) (- i 1))))
+
+; LPUSHX / RPUSHX: push only when the list already exists.
+; Returns the new length, or 0 when the key is not a list.
+(define (store-list-pushx! db key val left?)
+  (let ((e (store-touch! db key)))
+    (if (or (not e) (not (string=? (hash-ref e "t" "") "list")))
+      0
+      (let ((items (list-items e))
+            (out (if left? (cons val (list-items e)) (append (list-items e) (list val)))))
+        (store-list-write! db key e out)
+        (length out)))))
+
+; LPOP key count / RPOP key count: pop up to `count` elements.
+; Returns the list of popped elements (empty when the key is missing).
+(define (store-list-pop-n! db key count left?)
+  (let ((e (store-touch! db key)))
+    (if (or (not e) (not (string=? (hash-ref e "t" "") "list")))
+      (list)
+      (let ((items (list-items e))
+            (n (length items))
+            (k (if (< count n) count n))
+            (taken (list))
+            (i 0))
+        (if (<= k 0)
+          (list)
+          (begin
+            (while (lambda () (< i k)) (lambda ()
+              (set! taken (cons (if left?
+                                   (list-ref items i)
+                                   (list-ref items (- n 1 i)))
+                                taken))
+              (set! i (+ i 1))))
+            (set! taken (reverse taken))
+            (if left?
+              (store-list-write! db key e (list-tail items k))
+              (store-list-write! db key e (list-head items (- n k))))
+            taken))))))
+
+; LREM key count element: count > 0 from the head, < 0 from the tail,
+; 0 removes every occurrence. Returns the number removed.
+(define (store-list-remove! db key count val)
+  (let ((e (store-touch! db key)))
+    (if (or (not e) (not (string=? (hash-ref e "t" "") "list")))
+      0
+      (let ((items (list-items e))
+            (n (length items))
+            (hits (list))
+            (i 0))
+        (while (lambda () (< i n)) (lambda ()
+          (if (string=? (list-ref items i) val)
+            (set! hits (cons i hits)))
+          (set! i (+ i 1))))
+        (let ((hits (reverse hits))
+              (rm (list)))
+          (if (= count 0)
+            (set! rm hits)
+            (if (> count 0)
+              (let ((k 0))
+                (while (lambda () (and (pair? hits) (< k count))) (lambda ()
+                  (set! rm (cons (car hits) rm))
+                  (set! hits (cdr hits))
+                  (set! k (+ k 1)))))
+              (set! rm (list-tail hits (- (length hits) (- count))))))
+          (let ((out (list))
+                (j 0))
+            (while (lambda () (< j n)) (lambda ()
+              (if (not (member j rm))
+                (set! out (cons (list-ref items j) out)))
+              (set! j (+ j 1))))
+            (store-list-write! db key e (reverse out))
+            (length rm)))))))
+
+; LINSERT key BEFORE|AFTER pivot element.
+; Returns the new length, 0 when the key is missing, -1 when the pivot is
+; not in the list.
+(define (store-list-insert! db key before? pivot val)
+  (let ((e (store-touch! db key)))
+    (if (or (not e) (not (string=? (hash-ref e "t" "") "list")))
+      0
+      (let ((items (list-items e))
+            (n (length items))
+            (found -1)
+            (i 0))
+        (while (lambda () (and (< found 0) (< i n))) (lambda ()
+          (if (string=? (list-ref items i) pivot)
+            (set! found i)
+            #f)
+          (set! i (+ i 1))))
+        (if (< found 0)
+          -1
+          (let ((head (list-head items found))
+                (tail (list-tail items found))
+                (out (list)))
+            (if before?
+              (set! out (append head (cons val tail)))
+              (set! out (append head (cons pivot (cons val (list-tail tail 1))))))
+            (store-list-write! db key e out)
+            (length out)))))))
+
+; LSET key index element: 1 on success, 0 when the key is missing, -1 when
+; the index is out of range.
+(define (store-list-set! db key index val)
+  (let ((e (store-touch! db key)))
+    (if (or (not e) (not (string=? (hash-ref e "t" "") "list")))
+      0
+      (let ((items (list-items e))
+            (n (length items))
+            (i index))
+        (if (< i 0) (set! i (+ n i)))
+        (if (or (< i 0) (>= i n))
+          -1
+          (let ((out (list))
+                (j 0))
+            (while (lambda () (< j n)) (lambda ()
+              (set! out (cons (if (= j i) val (list-ref items j)) out))
+              (set! j (+ j 1))))
+            (store-list-write! db key e (reverse out))
+            1))))))
+
+; LPOS key element [RANK r] [COUNT c [MAXLEN m]]: the indexes of the
+; element. Returns the list of indexes (empty when there is none).
+(define (store-list-pos db key val rank count maxlen)
+  (let ((e (store-touch! db key)))
+    (if (or (not e) (not (string=? (hash-ref e "t" "") "list")))
+      (list)
+      (let ((items (list-items e))
+            (n (length items))
+            (hits (list))
+            (i 0))
+        (while (lambda () (< i n)) (lambda ()
+          (if (string=? (list-ref items i) val)
+            (set! hits (cons i hits)))
+          (set! i (+ i 1))))
+        (let ((hits (reverse hits))
+              (r rank))
+          (if (< r 0)
+            (set! r (+ (length hits) r 1)))
+          (let ((ordered (if (< r 1) hits (list-tail hits (- r 1))))
+                (out (list))
+                (k 0))
+            (while (lambda () (and (pair? ordered)
+                                   (or (= count 0) (< k count))
+                                   (or (= maxlen 0) (< k maxlen)))) (lambda ()
+              (set! out (cons (car ordered) out))
+              (set! k (+ k 1))
+              (set! ordered (cdr ordered))))
+            (reverse out)))))))
+
+; LMOVE source destination LEFT|RIGHT LEFT|RIGHT (and RPOPLPUSH).
+; Returns the moved element, or #f when the source is empty.
+(define (store-list-move! db src dst from-left? to-left?)
+  (let ((e (store-touch! db src)))
+    (if (or (not e) (not (string=? (hash-ref e "t" "") "list")))
+      #f
+      (let ((items (list-items e))
+            (n (length items)))
+        (if (= n 0)
+          #f
+          (let ((v (if from-left? (car items) (list-ref items (- n 1))))
+                (rest (if from-left?
+                          (list-tail items 1)
+                          (list-head items (- n 1)))))
+            (store-list-write! db src e rest)
+            (let ((de (store-ensure-list! db dst)))
+              (if (not de)
+                #f
+                (let ((ditems (list-items de)))
+                  (store-list-write! db dst de
+                                     (if to-left?
+                                       (cons v ditems)
+                                       (append ditems (list v))))
+                  v)))))))))
+
+; LTRIM key start stop: keep only the elements in the range.
+(define (store-list-trim! db key start stop)
+  (let ((e (store-touch! db key)))
+    (if (or (not e) (not (string=? (hash-ref e "t" "") "list")))
+      0
+      (let ((items (list-items e))
+            (n (length items))
+            (s start)
+            (p stop))
+        (if (< s 0) (set! s (+ n s)))
+        (if (< p 0) (set! p (+ n p)))
+        (if (< s 0) (set! s 0))
+        (if (>= p n) (set! p (- n 1)))
+        (if (or (>= s n) (< p s))
+          (begin (hash-remove! db key) 1)
+          (let ((out (list))
+                (i 0))
+            (while (lambda () (< i n)) (lambda ()
+              (if (and (>= i s) (<= i p))
+                (set! out (cons (list-ref items i) out)))
+              (set! i (+ i 1))))
+            (store-list-write! db key e (reverse out))
+            1))))))
+
+; A string of n NUL bytes. list->string drops NUL codes, so the bytes come
+; from a literal and the string grows by doubling (a linear append would be
+; quadratic in the offset).
+(define (make-nul-string n)
+  (let ((s "")
+        (left n)
+        (chunk 1))
+    (while (lambda () (> left 0)) (lambda ()
+      (let ((k (if (< chunk left) chunk left))
+            (part "")
+            (j 0))
+        (while (lambda () (< j k)) (lambda ()
+          (set! part (string-append part "\x00"))
+          (set! j (+ j 1))))
+        (set! s (string-append s part))
+        (set! left (- left k))
+        (set! chunk (* chunk 2)))))
+    s))
+
+; SETRANGE key offset value: overwrite part of the string, padding with NUL
+; bytes. Returns the new length, or -1 when the key holds a non-string.
+(define (store-setrange! db key offset val)
+  (let ((e (store-touch! db key)))
+    (if (and e (not (string=? (hash-ref e "t" "") "string")))
+      -1
+      (let ((cur (if e (hash-ref e "v" "") ""))
+            (vlen (string-length val)))
+        (if (< offset 0)
+          (begin
+            (store-set-string! db key val 0)
+            (string-length val))
+          (let ((curlen (string-length cur))
+                (prefix (if (> offset curlen)
+                            (string-append cur (make-nul-string (- offset curlen)))
+                            (substring cur 0 offset)))
+                (tail-start (+ offset vlen)))
+            (let ((tail (if (> tail-start curlen)
+                            ""
+                            (substring cur tail-start curlen))))
+              (let ((newv (string-append prefix val tail)))
+                (store-set-string! db key newv 0)
+                (string-length newv)))))))))
+
+; GETRANGE key start end: the substring, with Redis index semantics.
+; Returns the empty string when the key is missing.
+(define (store-getrange db key start stop)
+  (let ((e (store-touch! db key)))
+    (if (or (not e) (not (string=? (hash-ref e "t" "") "string")))
+      ""
+      (let ((s (hash-ref e "v" ""))
+            (n (string-length s))
+            (a start)
+            (b stop))
+        (if (< a 0) (set! a (+ n a)))
+        (if (< b 0) (set! b (+ n b)))
+        (if (< a 0) (set! a 0))
+        (if (>= b n) (set! b (- n 1)))
+        (if (or (>= a n) (< b a))
+          ""
+          (substring s a (+ b 1)))))))
+
+; INCRBYFLOAT key delta: the new value, or #f when the value or the delta is
+; not a number.
+(define (store-incr-float! db key delta)
+  (let ((e (store-touch! db key))
+        (d (string->number delta)))
+    (if (not (number? d))
+      #f
+      (if (and e (not (string=? (hash-ref e "t" "") "string")))
+        #f
+        (let ((cur (if e (hash-ref e "v" "") "0"))
+              (v (string->number cur)))
+          (if (not (number? v))
+            #f
+            (let ((out (number->string (+ v d))))
+              (store-set-string! db key out 0)
+              out)))))))
+
+; MSETNX: set every pair only when none of the keys exist.
+; Returns 1 when the pairs were set, 0 when one of the keys exists.
+(define (store-msetnx! db pairs)
+  (let ((ps pairs)
+        (ok #t))
+    (while (lambda () (and (pair? ps) ok)) (lambda ()
+      ; store-exists? takes a list of keys and returns how many exist.
+      (if (> (store-exists? db (list (car (car ps)))) 0)
+        (set! ok #f)
+        #f)
+      (set! ps (cdr ps))))
+    (if (not ok)
+      0
+      (begin
+        (let ((ps pairs))
+          (while (lambda () (pair? ps)) (lambda ()
+            (store-set-string! db (car ps) (car (cdr ps)) 0)
+            (set! ps (cdr (cdr ps))))))
+        1))))
+
+; PEXPIRE key millis: the same as EXPIRE, in milliseconds.
+(define (store-pexpire! db key ms)
+  (let ((e (store-touch! db key)))
+    (if (not e)
+      0
+      (begin
+        (hash-set! e "ex" (+ (current-time-ms) ms))
+        (hash-set! db key e)
+        1))))
+
+; PTTL key: the remaining time in milliseconds (-1 no TTL, -2 no key).
+(define (store-pttl db key)
+  (let ((e (store-get db key)))
+    (if (not e)
+      -2
+      (let ((ex (hash-ref e "ex" 0)))
+        (if (= ex 0)
+          -1
+          (let ((left (- ex (current-time-ms))))
+            (if (< left 0) -2 left)))))))
+
+; EXPIRE key seconds [NX|XX|GT|LT].
+; NX: only when the key has no TTL. XX: only when it has one.
+; GT: only when the new TTL is longer. LT: only when it is shorter.
+; Returns 1 when the TTL was set, 0 otherwise.
+(define (store-expire-cond! db key seconds flag)
+  (let ((e (store-touch! db key)))
+    (if (not e)
+      0
+      (let ((ex (hash-ref e "ex" 0))
+            (now (current-time-ms))
+            (ms (* seconds 1000))
+            (new (+ now ms))
+            (old-left (if (= ex 0) -1 (- ex now)))
+            (ok #t))
+        (if (flag "NX")
+          (set! ok (= ex 0))
+          (if (flag "XX")
+            (set! ok (not (= ex 0)))
+            (if (flag "GT")
+              (set! ok (or (= ex 0) (> old-left ms)))
+              (if (flag "LT")
+                (set! ok (and (not (= ex 0)) (< old-left ms)))
+                #t))))
+        (if ok
+          (begin (hash-set! e "ex" new) (hash-set! db key e) 1)
+          0)))))
+
+; HSCAN key cursor: the cursor and the field/value pairs.
+(define (store-hash-scan db key)
+  (let ((e (store-touch! db key)))
+    (if (or (not e) (not (string=? (hash-ref e "t" "") "hash")))
+      (list "0" (list))
+      (let ((h (hash-ref e "v" (hash)))
+            (out (list)))
+        (while (lambda () (pair? h)) (lambda ()
+          (set! out (cons (cons (car h) (cdr h)) out))
+          (set! h (cdr h))))
+        (list "0" (reverse out))))))
+
+; ZRANGEBYSCORE key min max [LIMIT offset count]: the members with
+; min <= score <= max, in score order.
+; `min` and `max` are (value exclusive?) pairs; an exclusive bound is only
+; honoured for min (Redis allows an exclusive max too).
+(define (store-zrangebyscore db key min max offset count)
+  (let ((e (store-touch! db key)))
+    (if (or (not e) (not (string=? (hash-ref e "t" "") "zset")))
+      (list)
+      (let ((zs (hash-ref e "v" (list)))
+            (out (list))
+            (skipped 0)
+            (taken 0))
+        (while (lambda () (pair? zs)) (lambda ()
+          ; a zset entry is (list member score)
+          (let ((m (car zs))
+                (sc (car (cdr m)))
+                (lo (car min))
+                (hi (car max))
+                (lox (list-ref min 1))
+                (hix (list-ref max 1)))
+            (if (and (if lox (> sc lo) (>= sc lo))
+                     (if hix (< sc hi) (<= sc hi)))
+              (begin
+                (if (and (> offset 0) (< skipped offset))
+                  (set! skipped (+ skipped 1))
+                  (if (or (= count 0) (< taken count))
+                    (begin
+                      (set! out (cons (list (car m) sc) out))
+                      (set! taken (+ taken 1))))))
+              #f))
+          (set! zs (cdr zs))))
+        (reverse out)))))

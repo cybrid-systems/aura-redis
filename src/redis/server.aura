@@ -26,6 +26,7 @@
 ;   - no AUTH / persistence / pubsub / cluster
 
 (require "std/socket" all:)
+(require "std/exception" all:)
 (require "src/redis/resp" all:)
 (require "src/redis/commands" all:)
 
@@ -58,7 +59,13 @@
       (lambda ()
         (if (>= pos n)
           (set! done #t)
-          (let ((r (resp-try-parse-request buf pos)))
+          ; A bug in the parse or the dispatch must not leave the client
+          ; waiting forever: catch it, answer with an error and close. The
+          ; catch stays off the blocking recv — a try around it breaks the
+          ; connection.
+          (let ((r (try
+                     (resp-try-parse-request buf pos)
+                     (catch e (list -1 (list "proto-error" "ERR internal error"))))))
             (if (not r)
               (set! done #t)
               (let ((next (car r))
@@ -75,7 +82,9 @@
                     ; in Redis — skip it instead of answering.
                     (if (pair? args)
                       (begin
-                        (tcp-send sock (cmd-dispatch args))
+                        (tcp-send sock
+                                  (try (cmd-dispatch args)
+                                       (catch e (resp-encode-error "ERR internal error"))))
                         (if (cmd-eq? (car args) "QUIT")
                           (begin (set! quit #t) (set! done #t)))))
                     (set! pos next)))))))))
@@ -99,6 +108,7 @@
       ((string? r) r)
       (else #f))))
 
+; Serve one client.
 (define (serve-client sock)
   (let ((buf "")
         (alive #t))

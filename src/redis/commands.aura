@@ -85,13 +85,34 @@
               (string=? (substring key 0 prelen) pre))))
       (else (string=? pattern key)))))
 
+
+; The largest score a zset can hold; "-inf" / "+inf" map to it. Aura has no
+; infinity literal, and 1e308 is far above any score in practice.
+(define *SCORE-INF* 1e308)
+
+; A ZRANGEBYSCORE bound: "-inf", "+inf", "(1.5" (exclusive) or "1.5".
+; Returns (list value exclusive?) or #f when the bound is not a number.
+(define (parse-score-bound s)
+  (if (string=? s "-inf")
+    (list (- *SCORE-INF*) #f)
+    (if (string=? s "+inf")
+      (list *SCORE-INF* #f)
+      (if (and (> (string-length s) 0) (= (string-ref s 0) 40))
+        (let ((v (string->number (substring s 1 (string-length s)))))
+          (if (number? v) (list v #t) #f))
+        (let ((v (string->number s)))
+          (if (number? v) (list v #f) #f))))))
+
 (define (parse-set-opts args)
-  ; Returns (list value expire-at-ms nx xx) — expire-at 0 means none; nx/xx are #t/#f
-  ; args = (SET key value [EX sec|PX ms] [NX|XX] ...)
+  ; Returns (list value expire-at-ms nx xx keepttl get?)
+  ; expire-at 0 means none; nx/xx/keepttl/get? are #t/#f
+  ; args = (SET key value [EX sec|PX ms] [NX|XX] [KEEPTTL] [GET] ...)
   (let ((val (arg-at args 2))
         (ex-ms 0)
         (nx #f)
         (xx #f)
+        (keepttl #f)
+        (get? #f)
         (i 3)
         (n (length args))
         (ok #t))
@@ -113,11 +134,15 @@
              (set! nx #t) (set! i (+ i 1)))
             ((string=? o "XX")
              (set! xx #t) (set! i (+ i 1)))
+            ((string=? o "KEEPTTL")
+             (set! keepttl #t) (set! i (+ i 1)))
+            ((string=? o "GET")
+             (set! get? #t) (set! i (+ i 1)))
             (else (set! ok #f))))))
     (if (and ok (string? val))
       (list val
             (if (> ex-ms 0) (+ (current-time-ms) ex-ms) 0)
-            nx xx)
+            nx xx keepttl get?)
       #f)))
 
 (define (info-bulk)
@@ -198,14 +223,25 @@
                      (ex (list-ref opts 1))
                      (nx (list-ref opts 2))
                      (xx (list-ref opts 3))
+                     (keepttl (list-ref opts 4))
+                     (get? (list-ref opts 5))
                      (key (arg-at args 1)))
-                 (let ((exists (if (store-touch! *redis-db* key) #t #f)))
+                 (let ((e (store-touch! *redis-db* key))
+                       (exists (if e #t #f))
+                       (old (if e (hash-ref e "v" "") #f)))
                    (cond
                      ((and nx exists) *RESP-NULL*)
                      ((and xx (not exists)) *RESP-NULL*)
                      (else
-                      (store-set-string! *redis-db* key val ex)
-                      *RESP-OK*))))))))
+                      ; KEEPTTL keeps the current deadline; GET returns the
+                      ; old value instead of +OK.
+                      (let ((deadline (if keepttl
+                                         (if e (hash-ref e "ex" 0) 0)
+                                         ex)))
+                        (store-set-string! *redis-db* key val deadline)
+                        (if get?
+                          (resp-encode (if old (list "bulk" old) (list "null")))
+                          *RESP-OK*))))))))))
 
         ((cmd-eq? cmd "SETEX")
          (if (< nargs 4)
@@ -371,13 +407,27 @@
            (resp-encode-error "ERR wrong number of arguments for 'ttl' command")
            (resp-encode-int (store-ttl *redis-db* (arg-at args 1)))))
 
+        ; EXPIRE key seconds [NX|XX|GT|LT]: the flag decides whether the TTL
+        ; is set (NX: only without a TTL, XX: only with one, GT/LT: only when
+        ; the new TTL is longer / shorter).
         ((cmd-eq? cmd "EXPIRE")
          (if (< nargs 3)
            (resp-encode-error "ERR wrong number of arguments for 'expire' command")
-           (let ((sec (string->number (arg-at args 2))))
-             (if (not (number? sec))
-               (resp-encode-error "ERR value is not an integer or out of range")
-               (resp-encode-int (store-expire! *redis-db* (arg-at args 1) sec))))))
+           (if (> nargs 4)
+             (resp-encode-error "ERR syntax error")
+             (let ((sec (string->number (arg-at args 2)))
+                   (flag (if (= nargs 4) (ascii-upcase (arg-at args 3)) "")))
+               (if (not (number? sec))
+                 (resp-encode-error "ERR value is not an integer or out of range")
+                 (if (and (> (string-length flag) 0)
+                          (not (or (string=? flag "NX") (string=? flag "XX")
+                                   (string=? flag "GT") (string=? flag "LT"))))
+                   (resp-encode-error "ERR syntax error")
+                   (if (= (string-length flag) 0)
+                     (resp-encode-int (store-expire! *redis-db* (arg-at args 1) sec))
+                     (resp-encode-int
+                       (store-expire-cond! *redis-db* (arg-at args 1) sec
+                                           (lambda (f) (string=? f flag)))))))))))
 
         ; LPUSH / RPUSH take one or more values (Redis pushes them all, in
         ; order) and reply with the list length after the pushes.
@@ -415,15 +465,42 @@
                (resp-encode-error "WRONGTYPE Operation against a key holding the wrong kind of value")
                (resp-encode-int len)))))
 
+        ; LPOP key [count]: without a count Redis replies with the element or
+        ; nil; with a count it replies with an array (empty when the key is
+        ; missing).
         ((cmd-eq? cmd "LPOP")
          (if (< nargs 2)
            (resp-encode-error "ERR wrong number of arguments for 'lpop' command")
-           (resp-encode (wire-bulk-or-null (store-list-pop! *redis-db* (arg-at args 1) #t)))))
+           (if (= nargs 2)
+             (resp-encode (wire-bulk-or-null (store-list-pop! *redis-db* (arg-at args 1) #t)))
+             (if (> nargs 3)
+               (resp-encode-error "ERR wrong number of arguments for 'lpop' command")
+               (let ((cnt (string->number (arg-at args 2))))
+                 (if (not (number? cnt))
+                   (resp-encode-error "ERR value is not an integer or out of range")
+                   (let ((xs (store-list-pop-n! *redis-db* (arg-at args 1) cnt #t))
+                         (items (list)))
+                     (while (lambda () (pair? xs)) (lambda ()
+                       (set! items (cons (list "bulk" (car xs)) items))
+                       (set! xs (cdr xs))))
+                     (resp-encode-array (reverse items)))))))))
 
         ((cmd-eq? cmd "RPOP")
          (if (< nargs 2)
            (resp-encode-error "ERR wrong number of arguments for 'rpop' command")
-           (resp-encode (wire-bulk-or-null (store-list-pop! *redis-db* (arg-at args 1) #f)))))
+           (if (= nargs 2)
+             (resp-encode (wire-bulk-or-null (store-list-pop! *redis-db* (arg-at args 1) #f)))
+             (if (> nargs 3)
+               (resp-encode-error "ERR wrong number of arguments for 'rpop' command")
+               (let ((cnt (string->number (arg-at args 2))))
+                 (if (not (number? cnt))
+                   (resp-encode-error "ERR value is not an integer or out of range")
+                   (let ((xs (store-list-pop-n! *redis-db* (arg-at args 1) cnt #f))
+                         (items (list)))
+                     (while (lambda () (pair? xs)) (lambda ()
+                       (set! items (cons (list "bulk" (car xs)) items))
+                       (set! xs (cdr xs))))
+                     (resp-encode-array (reverse items)))))))))
 
         ((cmd-eq? cmd "LLEN")
          (if (< nargs 2)
@@ -765,6 +842,283 @@
                         (store-spop *redis-db* (arg-at args 1) (arg-at args 2))
                         (store-spop *redis-db* (arg-at args 1) #f))))
              (resp-encode (if m (list "bulk" m) (list "null"))))))
+
+
+        ; --- string commands added for Redis parity ---
+
+        ((cmd-eq? cmd "GETDEL")
+         (if (< nargs 2)
+           (resp-encode-error "ERR wrong number of arguments for 'getdel' command")
+           (let ((e (store-touch! *redis-db* (arg-at args 1))))
+             (if (not e)
+               *RESP-NULL*
+               (let ((v (hash-ref e "v" "")))
+                 (store-del! *redis-db* (list (arg-at args 1)))
+                 (resp-encode-bulk v))))))
+
+        ((cmd-eq? cmd "GETEX")
+         (if (< nargs 2)
+           (resp-encode-error "ERR wrong number of arguments for 'getex' command")
+           (let ((e (store-touch! *redis-db* (arg-at args 1))))
+             (if (not e)
+               *RESP-NULL*
+               (let ((v (hash-ref e "v" ""))
+                     (key (arg-at args 1))
+                     (ex 0))
+                 (let ((i 2))
+                   (while (lambda () (< i nargs)) (lambda ()
+                     (let ((opt (ascii-upcase (arg-at args i))))
+                       (if (string=? opt "EX")
+                           (begin
+                             (set! ex (+ (current-time-ms) (* 1000 (string->number (arg-at args (+ i 1))))))
+                             (set! i (+ i 2)))
+                           (if (string=? opt "PX")
+                               (begin
+                                 (set! ex (+ (current-time-ms) (string->number (arg-at args (+ i 1)))))
+                                 (set! i (+ i 2)))
+                               (if (string=? opt "PERSIST")
+                                   (begin (set! ex 0) (set! i (+ i 1)))
+                                   (set! i (+ i 1))))))))
+                 (store-set-string! *redis-db* key v ex)
+                 (resp-encode-bulk v)))))))
+
+        ((cmd-eq? cmd "SETRANGE")
+         (if (< nargs 4)
+           (resp-encode-error "ERR wrong number of arguments for 'setrange' command")
+           (let ((off (string->number (arg-at args 2))))
+             (if (not (number? off))
+               (resp-encode-error "ERR value is not an integer or out of range")
+               (let ((r (store-setrange! *redis-db* (arg-at args 1) off (arg-at args 3))))
+                 (if (< r 0)
+                   (resp-encode-error "WRONGTYPE Operation against a key holding the wrong kind of value")
+                   (resp-encode-int r)))))))
+
+        ; SUBSTR is the deprecated spelling of GETRANGE.
+        ((cmd-eq? cmd "SUBSTR")
+         (if (< nargs 4)
+           (resp-encode-error "ERR wrong number of arguments for 'substr' command")
+           (let ((s (string->number (arg-at args 2)))
+                 (p (string->number (arg-at args 3))))
+             (if (or (not (number? s)) (not (number? p)))
+               (resp-encode-error "ERR value is not an integer or out of range")
+               (resp-encode-bulk (store-getrange *redis-db* (arg-at args 1) s p))))))
+
+        ((cmd-eq? cmd "GETRANGE")
+         (if (< nargs 4)
+           (resp-encode-error "ERR wrong number of arguments for 'getrange' command")
+           (let ((s (string->number (arg-at args 2)))
+                 (p (string->number (arg-at args 3))))
+             (if (or (not (number? s)) (not (number? p)))
+               (resp-encode-error "ERR value is not an integer or out of range")
+               (resp-encode-bulk (store-getrange *redis-db* (arg-at args 1) s p))))))
+
+        ((cmd-eq? cmd "INCRBYFLOAT")
+         (if (< nargs 3)
+           (resp-encode-error "ERR wrong number of arguments for 'incrbyfloat' command")
+           (let ((r (store-incr-float! *redis-db* (arg-at args 1) (arg-at args 2))))
+             (if (not r)
+               (resp-encode-error "ERR value is not a valid float")
+               (resp-encode-bulk r)))))
+
+        ((cmd-eq? cmd "MSETNX")
+         (if (or (< nargs 3) (not (= 0 (modulo (- nargs 1) 2))))
+           (resp-encode-error "ERR wrong number of arguments for 'msetnx' command")
+           (let ((pairs (list))
+                 (i 1))
+             (while (lambda () (< i nargs)) (lambda ()
+               (set! pairs (cons (list (arg-at args i) (arg-at args (+ i 1))) pairs))
+               (set! i (+ i 2))))
+             (resp-encode-int (store-msetnx! *redis-db* (reverse pairs))))))
+
+        ; --- list commands added for Redis parity ---
+
+        ((cmd-eq? cmd "LPUSHX")
+         (if (< nargs 3)
+           (resp-encode-error "ERR wrong number of arguments for 'lpushx' command")
+           (resp-encode-int (store-list-pushx! *redis-db* (arg-at args 1) (arg-at args 2) #t))))
+
+        ((cmd-eq? cmd "RPUSHX")
+         (if (< nargs 3)
+           (resp-encode-error "ERR wrong number of arguments for 'rpushx' command")
+           (resp-encode-int (store-list-pushx! *redis-db* (arg-at args 1) (arg-at args 2) #f))))
+
+        ((cmd-eq? cmd "LREM")
+         (if (< nargs 4)
+           (resp-encode-error "ERR wrong number of arguments for 'lrem' command")
+           (let ((cnt (string->number (arg-at args 2))))
+             (if (not (number? cnt))
+               (resp-encode-error "ERR value is not an integer or out of range")
+               (resp-encode-int (store-list-remove! *redis-db* (arg-at args 1) cnt (arg-at args 3)))))))
+
+        ((cmd-eq? cmd "LINSERT")
+         (if (< nargs 5)
+           (resp-encode-error "ERR wrong number of arguments for 'linsert' command")
+           (let ((where (ascii-upcase (arg-at args 2))))
+             (if (not (or (string=? where "BEFORE") (string=? where "AFTER")))
+               (resp-encode-error "ERR syntax error")
+               (resp-encode-int
+                 (store-list-insert! *redis-db* (arg-at args 1)
+                                     (string=? where "BEFORE")
+                                     (arg-at args 3) (arg-at args 4)))))))
+
+        ((cmd-eq? cmd "LSET")
+         (if (< nargs 4)
+           (resp-encode-error "ERR wrong number of arguments for 'lset' command")
+           (let ((idx (string->number (arg-at args 2))))
+             (if (not (number? idx))
+               (resp-encode-error "ERR value is not an integer or out of range")
+               (let ((r (store-list-set! *redis-db* (arg-at args 1) idx (arg-at args 3))))
+                 (if (= r 0)
+                   (resp-encode-error "ERR no such key")
+                   (if (= r -1)
+                     (resp-encode-error "ERR index out of range")
+                     *RESP-OK*)))))))
+
+        ((cmd-eq? cmd "LPOS")
+         (if (< nargs 3)
+           (resp-encode-error "ERR wrong number of arguments for 'lpos' command")
+           (let ((rank 1)
+                 (count 0)
+                 (maxlen 0)
+                 (i 3))
+             (while (lambda () (< i nargs)) (lambda ()
+               (let ((opt (ascii-upcase (arg-at args i))))
+                 (if (string=? opt "RANK")
+                     (begin (set! rank (string->number (arg-at args (+ i 1)))) (set! i (+ i 2)))
+                     (if (string=? opt "COUNT")
+                         (begin (set! count (string->number (arg-at args (+ i 1)))) (set! i (+ i 2)))
+                         (if (string=? opt "MAXLEN")
+                             (begin (set! maxlen (string->number (arg-at args (+ i 1)))) (set! i (+ i 2)))
+                             (set! i (+ i 1))))))))
+             (let ((ps (store-list-pos *redis-db* (arg-at args 1) (arg-at args 2) rank count maxlen)))
+               (if (and (= count 0) (pair? ps))
+                 (resp-encode (list "int" (car ps)))
+                 (let ((items (list))
+                       (xs ps))
+                   (while (lambda () (pair? xs)) (lambda ()
+                     (set! items (cons (list "bulk" (number->string (car xs))) items))
+                     (set! xs (cdr xs))))
+                   (resp-encode-array (reverse items))))))))
+
+        ((cmd-eq? cmd "LMOVE")
+         (if (< nargs 5)
+           (resp-encode-error "ERR wrong number of arguments for 'lmove' command")
+           (let ((from (ascii-upcase (arg-at args 3)))
+                 (to (ascii-upcase (arg-at args 4))))
+             (if (or (not (or (string=? from "LEFT") (string=? from "RIGHT")))
+                     (not (or (string=? to "LEFT") (string=? to "RIGHT"))))
+               (resp-encode-error "ERR syntax error")
+               (resp-encode (wire-bulk-or-null
+                 (store-list-move! *redis-db* (arg-at args 1) (arg-at args 2)
+                                   (string=? from "LEFT") (string=? to "LEFT"))))))))
+
+        ((cmd-eq? cmd "RPOPLPUSH")
+         (if (< nargs 3)
+           (resp-encode-error "ERR wrong number of arguments for 'rpoplpush' command")
+           (resp-encode (wire-bulk-or-null
+             (store-list-move! *redis-db* (arg-at args 1) (arg-at args 2) #f #t)))))
+
+        ((cmd-eq? cmd "LTRIM")
+         (if (< nargs 4)
+           (resp-encode-error "ERR wrong number of arguments for 'ltrim' command")
+           (let ((s (string->number (arg-at args 2)))
+                 (p (string->number (arg-at args 3))))
+             (if (or (not (number? s)) (not (number? p)))
+               (resp-encode-error "ERR value is not an integer or out of range")
+               (begin
+                 (store-list-trim! *redis-db* (arg-at args 1) s p)
+                 *RESP-OK*)))))
+
+        ; --- hash / zset / expiry commands added for Redis parity ---
+
+        ((cmd-eq? cmd "HSCAN")
+         (if (< nargs 3)
+           (resp-encode-error "ERR wrong number of arguments for 'hscan' command")
+           (let ((r (store-hash-scan *redis-db* (arg-at args 1)))
+                 (items (list))
+                 (fs (car (cdr r))))
+             (while (lambda () (pair? fs)) (lambda ()
+               (set! items (cons (list "bulk" (car (car fs))) items))
+               (set! items (cons (list "bulk" (cdr (car fs))) items))
+               (set! fs (cdr fs))))
+             (resp-encode-array
+               (cons (list "bulk" (car r))
+                     (cons (list "array" (reverse items)) (list)))))))
+
+        ((cmd-eq? cmd "ZRANGEBYSCORE")
+         (if (< nargs 4)
+           (resp-encode-error "ERR wrong number of arguments for 'zrangebyscore' command")
+           (let ((lo (parse-score-bound (arg-at args 2)))
+                 (hi (parse-score-bound (arg-at args 3)))
+                 (withscores #f)
+                 (offset 0)
+                 (count 0)
+                 (i 4))
+             (while (lambda () (< i nargs)) (lambda ()
+               (let ((opt (ascii-upcase (arg-at args i))))
+                 (if (string=? opt "WITHSCORES")
+                     (begin (set! withscores #t) (set! i (+ i 1)))
+                     (if (string=? opt "LIMIT")
+                         (begin
+                           (set! offset (string->number (arg-at args (+ i 1))))
+                           (set! count (string->number (arg-at args (+ i 2))))
+                           (set! i (+ i 3)))
+                         (set! i (+ i 1))))))))
+             (if (or (not lo) (not hi))
+               (resp-encode-error "ERR min or max is not a float")
+               (let ((ms (store-zrangebyscore *redis-db* (arg-at args 1) lo hi offset count))
+                     (items (list)))
+                 (while (lambda () (pair? ms)) (lambda ()
+                   (set! items (cons (list "bulk" (car (car ms))) items))
+                   (if withscores
+                     (set! items (cons (list "bulk" (number->string (car (cdr (car ms))))) items))
+                     #f)
+                   (set! ms (cdr ms))))
+                 (resp-encode-array (reverse items))))))
+
+        ((cmd-eq? cmd "PEXPIRE")
+         (if (< nargs 3)
+           (resp-encode-error "ERR wrong number of arguments for 'pexpire' command")
+           (let ((ms (string->number (arg-at args 2))))
+             (if (not (number? ms))
+               (resp-encode-error "ERR value is not an integer or out of range")
+               (resp-encode-int (store-pexpire! *redis-db* (arg-at args 1) ms))))))
+
+        ((cmd-eq? cmd "PTTL")
+         (if (< nargs 2)
+           (resp-encode-error "ERR wrong number of arguments for 'pttl' command")
+           (resp-encode-int (store-pttl *redis-db* (arg-at args 1)))))
+
+        ; TIME returns the server time as seconds and microseconds.
+        ((cmd-eq? cmd "TIME")
+         (if (= nargs 1)
+           (let ((ms (current-time-ms)))
+             (resp-encode-array
+               (list (list "bulk" (number->string (quotient ms 1000)))
+                     (list "bulk"
+                           (number->string (* 1000 (- ms (* 1000 (quotient ms 1000)))))))))
+           (resp-encode-error "ERR wrong number of arguments for 'time' command")))
+
+        ((cmd-eq? cmd "CLIENT")
+         (if (< nargs 2)
+           (resp-encode-error "ERR wrong number of arguments for 'client' command")
+           (let ((sub (ascii-upcase (arg-at args 1))))
+             (if (string=? sub "SETNAME")
+               (if (< nargs 3)
+                 (resp-encode-error "ERR wrong number of arguments for 'client|setname' command")
+                 *RESP-OK*)
+               (if (string=? sub "GETNAME")
+                 *RESP-NULL*
+                 (if (string=? sub "ID")
+                   (resp-encode-int 1)
+                   (resp-encode-error "ERR Unknown subcommand or wrong number of arguments for 'client'")))))))
+
+        ((cmd-eq? cmd "COMMAND")
+         (if (= nargs 2)
+           (if (string=? (ascii-upcase (arg-at args 1)) "COUNT")
+             (resp-encode-int 0)
+             (resp-encode-array (list)))
+           (resp-encode-array (list))))
 
         (else
          ; Redis: ERR unknown command 'foo', with args beginning with: 'a' 'b'
