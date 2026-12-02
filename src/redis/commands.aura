@@ -478,12 +478,15 @@
                (let ((cnt (string->number (arg-at args 2))))
                  (if (not (number? cnt))
                    (resp-encode-error "ERR value is not an integer or out of range")
-                   (let ((xs (store-list-pop-n! *redis-db* (arg-at args 1) cnt #t))
-                         (items (list)))
-                     (while (lambda () (pair? xs)) (lambda ()
-                       (set! items (cons (list "bulk" (car xs)) items))
-                       (set! xs (cdr xs))))
-                     (resp-encode-array (reverse items)))))))))
+                   ; a missing key answers with a null array, like redis
+                   (if (= (store-list-len *redis-db* (arg-at args 1)) 0)
+                     *RESP-NULL-ARRAY*
+                     (let ((xs (store-list-pop-n! *redis-db* (arg-at args 1) cnt #t))
+                           (items (list)))
+                       (while (lambda () (pair? xs)) (lambda ()
+                         (set! items (cons (list "bulk" (car xs)) items))
+                         (set! xs (cdr xs))))
+                       (resp-encode-array (reverse items))))))))))
 
         ((cmd-eq? cmd "RPOP")
          (if (< nargs 2)
@@ -495,12 +498,14 @@
                (let ((cnt (string->number (arg-at args 2))))
                  (if (not (number? cnt))
                    (resp-encode-error "ERR value is not an integer or out of range")
-                   (let ((xs (store-list-pop-n! *redis-db* (arg-at args 1) cnt #f))
-                         (items (list)))
-                     (while (lambda () (pair? xs)) (lambda ()
-                       (set! items (cons (list "bulk" (car xs)) items))
-                       (set! xs (cdr xs))))
-                     (resp-encode-array (reverse items)))))))))
+                   (if (= (store-list-len *redis-db* (arg-at args 1)) 0)
+                     *RESP-NULL-ARRAY*
+                     (let ((xs (store-list-pop-n! *redis-db* (arg-at args 1) cnt #f))
+                           (items (list)))
+                       (while (lambda () (pair? xs)) (lambda ()
+                         (set! items (cons (list "bulk" (car xs)) items))
+                         (set! xs (cdr xs))))
+                       (resp-encode-array (reverse items))))))))))
 
         ((cmd-eq? cmd "LLEN")
          (if (< nargs 2)
@@ -838,10 +843,25 @@
         ((cmd-eq? cmd "SPOP")
          (if (< nargs 2)
            (resp-encode-error "ERR wrong number of arguments for 'spop' command")
-           (let ((m (if (= nargs 3)
-                        (store-spop *redis-db* (arg-at args 1) (arg-at args 2))
-                        (store-spop *redis-db* (arg-at args 1) #f))))
-             (resp-encode (if m (list "bulk" m) (list "null"))))))
+           (if (= nargs 3)
+             ; SPOP key count answers with an array of the popped members
+             (let ((n (string->number (arg-at args 2)))
+                   (items (list))
+                   (i 0))
+               (if (not (number? n))
+                 (resp-encode-error "ERR value is not an integer or out of range")
+                 (begin
+                   ; The whole body has to be inside the lambda: an
+                   ; expression after it runs once, not per iteration.
+                   (while (lambda () (< i n)) (lambda ()
+                     (let ((m (store-spop *redis-db* (arg-at args 1) #f)))
+                       (if m
+                         (set! items (cons (list "bulk" m) items))
+                         (set! i n)))
+                     (set! i (+ i 1))))
+                   (resp-encode-array (reverse items)))))
+             (let ((m (store-spop *redis-db* (arg-at args 1) #f)))
+               (resp-encode (if m (list "bulk" m) (list "null")))))))
 
 
         ; --- string commands added for Redis parity ---
@@ -1038,8 +1058,7 @@
                  (items (list))
                  (fs (car (cdr r))))
              (while (lambda () (pair? fs)) (lambda ()
-               (set! items (cons (list "bulk" (car (car fs))) items))
-               (set! items (cons (list "bulk" (cdr (car fs))) items))
+               (set! items (cons (list "bulk" (car fs)) items))
                (set! fs (cdr fs))))
              (resp-encode-array
                (cons (list "bulk" (car r))
@@ -1119,6 +1138,77 @@
              (resp-encode-int 0)
              (resp-encode-array (list)))
            (resp-encode-array (list))))
+
+
+        ((cmd-eq? cmd "ZINCRBY")
+         (if (< nargs 4)
+           (resp-encode-error "ERR wrong number of arguments for 'zincrby' command")
+           (let ((r (store-zincrby *redis-db* (arg-at args 1) (arg-at args 2) (arg-at args 3))))
+             (if (not r)
+               (resp-encode-error "ERR value is not a valid float")
+               (resp-encode-bulk (number->string r))))))
+
+        ((cmd-eq? cmd "ZREVRANGE")
+         (if (< nargs 4)
+           (resp-encode-error "ERR wrong number of arguments for 'zrevrange' command")
+           (let ((st (string->number (arg-at args 2)))
+                 (sp (string->number (arg-at args 3))))
+             (if (or (not (number? st)) (not (number? sp)))
+               (resp-encode-error "ERR value is not an integer or out of range")
+               (let ((ms (store-zrevrange *redis-db* (arg-at args 1) st sp))
+                     (items (list)))
+                 (while (lambda () (pair? ms)) (lambda ()
+                   (set! items (cons (list "bulk" (car (car ms))) items))
+                   (set! ms (cdr ms))))
+                 (resp-encode-array (reverse items)))))))
+
+        ((cmd-eq? cmd "ZCOUNT")
+         (if (< nargs 4)
+           (resp-encode-error "ERR wrong number of arguments for 'zcount' command")
+           (let ((lo (parse-score-bound (arg-at args 2)))
+                 (hi (parse-score-bound (arg-at args 3))))
+             (if (or (not lo) (not hi))
+               (resp-encode-error "ERR min or max is not a float")
+               (resp-encode-int
+                 (length (store-zrangebyscore *redis-db* (arg-at args 1) lo hi 0 0)))))))
+
+        ((cmd-eq? cmd "EXPIRETIME")
+         (if (< nargs 2)
+           (resp-encode-error "ERR wrong number of arguments for 'expiretime' command")
+           (resp-encode-int (store-exptime *redis-db* (arg-at args 1) #f))))
+
+        ((cmd-eq? cmd "PEXPIRETIME")
+         (if (< nargs 2)
+           (resp-encode-error "ERR wrong number of arguments for 'pexpiretime' command")
+           (resp-encode-int (store-exptime *redis-db* (arg-at args 1) #t))))
+
+        ((cmd-eq? cmd "TOUCH")
+         (if (< nargs 2)
+           (resp-encode-error "ERR wrong number of arguments for 'touch' command")
+           (resp-encode-int (store-touch-count *redis-db* (arg-at args 1)))))
+
+        ((cmd-eq? cmd "SSCAN")
+         (if (< nargs 3)
+           (resp-encode-error "ERR wrong number of arguments for 'sscan' command")
+           (let ((r (store-set-scan *redis-db* (arg-at args 1)))
+                 (items (list))
+                 (ms (car (cdr r))))
+             (while (lambda () (pair? ms)) (lambda ()
+               (set! items (cons (list "bulk" (car ms)) items))
+               (set! ms (cdr ms))))
+             (resp-encode-array
+               (cons (list "bulk" (car r))
+                     (cons (list "array" (reverse items)) (list)))))))
+
+        ((cmd-eq? cmd "XDEL")
+         (if (< nargs 3)
+           (resp-encode-error "ERR wrong number of arguments for 'xdel' command")
+           (resp-encode-int (store-stream-xdel *redis-db* (arg-at args 1) (arg-at args 2)))))
+
+        ; RESET drops the connection state (the engine keeps none) and
+        ; answers like redis.
+        ((cmd-eq? cmd "RESET")
+         "+RESET\r\n")
 
         (else
          ; Redis: ERR unknown command 'foo', with args beginning with: 'a' 'b'

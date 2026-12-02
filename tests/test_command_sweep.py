@@ -193,6 +193,9 @@ CASES = [
 # on the server's own command table, and INFO / LOLWUT / DEBUG carry
 # server-specific content. They are reported, but they do not fail the run.
 INFORMATIONAL = {
+    # the popped member is random
+    "spop count",
+    "srandmember",
     "client id",
     "command count",
     "command docs",

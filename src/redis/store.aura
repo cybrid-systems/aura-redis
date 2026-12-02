@@ -78,7 +78,13 @@
         store-pttl
         store-expire-cond!
         store-hash-scan
-        store-zrangebyscore)
+        store-zrangebyscore
+        store-zrevrange
+        store-zincrby
+        store-exptime
+        store-touch-count
+        store-set-scan
+        store-stream-xdel)
 
 (define (store-new)
   (hash))
@@ -1321,16 +1327,19 @@
           (begin (hash-set! e "ex" new) (hash-set! db key e) 1)
           0)))))
 
-; HSCAN key cursor: the cursor and the field/value pairs.
+; HSCAN key cursor: the cursor and the field/value pairs, flat like redis
+; ([field, value, field, value, ...]).
 (define (store-hash-scan db key)
   (let ((e (store-touch! db key)))
     (if (or (not e) (not (string=? (hash-ref e "t" "") "hash")))
       (list "0" (list))
       (let ((h (hash-ref e "v" (hash)))
+            (ks (hash-keys h))
             (out (list)))
-        (while (lambda () (pair? h)) (lambda ()
-          (set! out (cons (cons (car h) (cdr h)) out))
-          (set! h (cdr h))))
+        (while (lambda () (pair? ks)) (lambda ()
+          (set! out (cons (car ks) out))
+          (set! out (cons (hash-ref h (car ks) "") out))
+          (set! ks (cdr ks))))
         (list "0" (reverse out))))))
 
 ; ZRANGEBYSCORE key min max [LIMIT offset count]: the members with
@@ -1365,3 +1374,89 @@
               #f))
           (set! zs (cdr zs))))
         (reverse out)))))
+
+; --- more operations for Redis parity -------------------------------------
+
+; ZREVRANGE key start stop: the members in reverse score order.
+(define (store-zrevrange db key start stop)
+  (let ((e (store-touch! db key)))
+    (if (or (not e) (not (string=? (hash-ref e "t" "") "zset")))
+      (list)
+      (let ((items (store-zrangebyscore db key (list (- 1e308) #f) (list 1e308 #f) 0 0))
+            (n (length items))
+            (s start)
+            (p stop))
+        (if (< s 0) (set! s (+ n s)))
+        (if (< p 0) (set! p (+ n p)))
+        (if (< s 0) (set! s 0))
+        (if (>= p n) (set! p (- n 1)))
+        (if (or (>= s n) (< p s))
+          (list)
+          (let ((out (list))
+                (i 0))
+            (while (lambda () (<= i p)) (lambda ()
+              (if (>= i s)
+                (set! out (cons (list-ref items (- n 1 i)) out)))
+              (set! i (+ i 1))))
+            (reverse out)))))))
+
+; ZINCRBY key delta member: the new score of the member.
+; Returns #f when the delta is not a number.
+(define (store-zincrby db key delta member)
+  (let ((d (string->number delta)))
+    (if (not (number? d))
+      #f
+      (let ((cur (store-zscore db key member)))
+        (let ((new (if cur (+ cur d) d)))
+          (store-zadd! db key (list (list member new)))
+          new)))))
+
+; EXPIRETIME / PEXPIRETIME: the absolute deadline in seconds / milliseconds.
+; -1 when the key has no TTL, -2 when the key does not exist.
+(define (store-exptime db key ms?)
+  (let ((e (store-touch! db key)))
+    (if (not e)
+      -2
+      (let ((ex (hash-ref e "ex" 0)))
+        (if (= ex 0)
+          -1
+          (if ms? ex (quotient ex 1000)))))))
+
+; TOUCH key: 1 when the key exists, 0 when it does not.
+(define (store-touch-count db key)
+  (if (store-touch! db key) 1 0))
+
+; SSCAN / ZSCAN: the cursor and the members.
+(define (store-set-scan db key)
+  (let ((e (store-touch! db key)))
+    (if (or (not e) (not (string=? (hash-ref e "t" "") "set")))
+      (list "0" (list))
+      (let ((ms (store-smembers db key)))
+        (list "0" ms)))))
+
+; XDEL key id: the number of entries deleted.
+(define (store-stream-xdel db key id)
+  (let ((e (store-touch! db key)))
+    (if (or (not e) (not (string=? (hash-ref e "t" "") "stream")))
+      0
+      (let ((entries (hash-ref e "v" (list)))
+            (parsed (stream-parse-id id))
+            (kept (list))
+            (removed 0))
+        (if (not (car parsed))
+          0
+          (begin
+            (while (lambda () (pair? entries)) (lambda ()
+              (let ((cur (car entries)))
+                ; a stream entry is (ms seq fields)
+                (if (and (= (car cur) (car (cdr parsed)))
+                         (= (car (cdr cur)) (car (cdr (cdr parsed)))))
+                  (set! removed (+ removed 1))
+                  (set! kept (cons cur kept))))
+              (set! entries (cdr entries))))
+            (if (> removed 0)
+              (begin
+                (hash-set! e "v" (reverse kept))
+                (hash-set! db key e))
+              #f)
+            removed))))))
