@@ -9,9 +9,14 @@
 ;
 ; AURA_REDIS_SYNC=1 also cuts the memory leak: memory allocated inside a
 ; spawned fiber is never reclaimed by the Aura runtime (upstream issue
-; cybrid-systems/aura#5729), so the fiber-per-client mode leaks ~130 bytes
-; per request and the sequential mode leaks ~10. Measured in
-; docs/perf-log.md; the C data plane does not leak.
+; cybrid-systems/aura#5729, still open on the 2026-12-03 nightly as
+; #5754), so the fiber-per-client mode leaks and the sequential mode
+; does not. Measured on the 2026-12-03 nightly: 5 clients x 1500
+; PINGs grew the RSS by 671 MB, about 91.7 kB per command; the same
+; clients in sequential mode cost ~1 kB per connection. A single
+; simultaneously-open connection costs ~540 kB in fiber mode. The C
+; data plane does not leak: it held 321,246 keys in 51 MB where this
+; engine used 6.2 GB for 34,410 keys.
 ;
 ; Worker count: run this on the DEFAULT Aura worker count (the "Soft Ready"
 ; profile uses one worker). The store is one shared hash mutated by every

@@ -191,8 +191,11 @@ the same way (`string-append` 197 MB, `number->string` 126 MB, `cons` 72 MB).
 Filed upstream: <https://github.com/cybrid-systems/aura/issues/5729>.
 
 **Mitigation:** `AURA_REDIS_SYNC=1` (sequential accept->serve, no
-`fiber:spawn`) cuts the server's leak from 130 B/request to 10 B/request, at
-the cost of serving one client at a time. The native C plane does not leak.
+`fiber:spawn`) cuts the leak to ~1 kB per connection, at the cost of
+serving one client at a time. The fiber mode leaks ~91.7 kB per command
+with five concurrent clients (measured on the 2026-12-03 nightly: 5
+clients x 1500 PINGs grew the RSS by 671 MB), and ~540 kB per
+simultaneously-open connection. The native C plane does not leak.
 
 **Protocol work this iteration:** the pure-Aura engine had no inline-command
 support, so redis-benchmark's opening inline `PING` was rejected and every run
