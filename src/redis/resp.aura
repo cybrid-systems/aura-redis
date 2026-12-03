@@ -45,6 +45,15 @@
 (define *RESP-ONE* ":1\r\n")
 ; Redis refuses an unterminated inline request longer than 64 KiB.
 (define *INLINE-MAX* 65536)
+; The largest element count a multibulk header may promise. Redis parses
+; the count and rejects only what does not fit an int (networking.c:
+; `if (!ok || ll > INT_MAX)`), so a header of 2147483647 elements is
+; accepted and the server waits for them, while 2147483648 is a
+; protocol error. The count here is read with string->number, which
+; returns a FLOAT for a long digit run: "99999999999999999999" parses
+; as 1e+20, so the comparison has to be against the same bound Redis
+; uses or the engine waits for 10^20 elements where redis answers.
+(define *MULTIBULK-MAX* 2147483647)
 
 (define (resp-crlf) "\r\n")
 
@@ -270,6 +279,12 @@
           ((not (number? alen))
            (list (+ cr 2) (resp-proto-msg "ERR Protocol error: invalid multibulk length")))
           ((< alen -1)
+           (list (+ cr 2) (resp-proto-msg "ERR Protocol error: invalid multibulk length")))
+          ((> alen *MULTIBULK-MAX*)
+           ; a count that does not fit an int is a protocol error, the
+           ; way redis answers it. Below the bound the server waits for
+           ; the elements the header promised, which is what redis
+           ; does too.
            (list (+ cr 2) (resp-proto-msg "ERR Protocol error: invalid multibulk length")))
           ((= alen -1)
            ; a null multibulk reads as an empty command: no reply
