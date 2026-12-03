@@ -14,38 +14,44 @@
   (begin (display "WARN: boundary-safe? false (continuing)\n") #t)
   #t)
 
-(set-code "(define (choose-fn dgets dsets dhits dmisses) \"\")")
+; The choose-fn contract: the policy bodies take nine signals (the M9
+; TTL signals joined the original four). The stub has to match, or the
+; swapped body is called with the wrong arity.
+(set-code "(define (choose-fn dgets dsets dhits dmisses devicted nkeys dexpired avg_ttl keys_ttl) \"\")")
 (eval-current)
 
 (hot-strategy:register! "choose-fn" *policy-choose-normal*)
 (let ((r (hot-strategy:swap! "choose-fn" *policy-choose-normal* "test-normal")))
   (display "swap normal=") (display r) (newline)
-  (if (not (car r)) (set! *fail* (+ *fail* 1)) #t))
+  (if (not (car r)) (set! *fail* (+ *fail* 1)) #t)
 
-(define w (choose-fn 10 100 5 5))
+; The policy bodies answer with the joint EVICT+LAYOUT form
+; ("lfu|flat"), not the bare kernel name.
+(define w (choose-fn 10 100 5 5 0 0 0 0 0))
 (display "write-heavy→") (display w) (newline)
-(if (not (string=? w "lfu")) (set! *fail* (+ *fail* 1)) #t)
+(if (not (string=? w "lfu|flat")) (set! *fail* (+ *fail* 1)) #t)
 
-(define r1 (choose-fn 500 10 480 20))
+(define r1 (choose-fn 500 10 480 20 0 0 0 0 0))
 (display "read-heavy→") (display r1) (newline)
-(if (not (string=? r1 "lru")) (set! *fail* (+ *fail* 1)) #t)
+(if (not (string=? r1 "lru|flat")) (set! *fail* (+ *fail* 1)) #t)
 
 (let ((r (hot-strategy:swap! "choose-fn" *policy-choose-inverted* "test-invert")))
   (display "swap invert=") (display r) (newline)
   (if (not (car r)) (set! *fail* (+ *fail* 1)) #t))
 
-(define w2 (choose-fn 10 100 5 5))
+(define w2 (choose-fn 10 100 5 5 0 0 0 0 0))
 (display "write-heavy inverted→") (display w2) (newline)
-(if (not (string=? w2 "lru")) (set! *fail* (+ *fail* 1)) #t)
+(if (not (string=? w2 "lru|flat")) (set! *fail* (+ *fail* 1)) #t)
 
 ; Broken body then heal
 (let ((r (hot-strategy:swap! "choose-fn" *policy-choose-broken* "test-broken")))
   (display "swap broken=") (display r) (newline))
 (display "heal→") (display (hot-strategy:heal!)) (newline)
-(define w3 (choose-fn 10 100 5 5))
+(define w3 (choose-fn 10 100 5 5 0 0 0 0 0))
 (display "after heal write→") (display w3) (newline)
-; heal restores last-good which was inverted (last successful swap)
-(if (not (or (string=? w3 "lru") (string=? w3 "lfu")))
+; heal restores the last-good body, which was the normal one
+; (the inverted swap was rolled back with the broken one).
+(if (not (or (string=? w3 "lru|flat") (string=? w3 "lfu|flat")))
   (set! *fail* (+ *fail* 1))
   #t)
 
