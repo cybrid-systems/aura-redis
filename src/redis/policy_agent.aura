@@ -110,7 +110,7 @@
   (begin
     (display "policy_agent: eval-current re-entry - skip reboot (early-guard)\n")
     #t)
-  (begin
+  (begin (begin
 (define *host* "127.0.0.1")
 (define *port* 6379)
 (define *tick-ms* 200)
@@ -2905,7 +2905,7 @@
           (display "policy_agent: give up reconnect\n")
           (set! *running* #f)
           (set! *fatal* #t))
-        (begin
+        (begin (begin
       (maybe-reload-profile!)
       (write-heartbeat!)
       ; HA test: after forced reconnect succeeds, exit cleanly (non-demo)
@@ -3378,7 +3378,7 @@
               (set! *running* #f)
               (set! *exit* 0))
             #t))
-        #t)))
+        #t))))
         )) ; end ensure-connected begin / while body
   #t)
 
@@ -3449,5 +3449,5 @@
 (display " profile=")
 (display *profile-name*)
 (newline)
-(if *fatal* (set! *exit* 1) #t)
+(if *fatal* (set! *exit* 1) #t))
 ) ; end A1 early-guard if/begin
